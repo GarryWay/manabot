@@ -31,6 +31,7 @@ Pricing algorithm per listing
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import statistics
 from dataclasses import dataclass
@@ -417,14 +418,36 @@ def compute_price(
     )
 
 
+_SET_CODE_RE = re.compile(r"[A-Z][A-Z0-9]{2,5}")
+
+
+def parse_dft_number(number: str, set_code: str) -> list[tuple[str, str]]:
+    """Split a double-sided token's compound collector number into the two faces'
+    own (set_code, collector_number) printings.
+
+    Same-set pairings are "a-b" (e.g. "3-11"). A face printed in a different token
+    set names that set in front of its number: TFRC "Gingerbrute Token // Jace" is
+    "12-TFRA-5" = TFRC #12 + TFRA #5 (seen in the ManaPool catalog, 2026-11-22).
+    Anything else returns [] — the caller then won't relist, rather than guess.
+    """
+    parts = [p.strip() for p in (number or "").split("-")]
+    if not all(parts):
+        return []
+    set_code = set_code.upper()
+    if len(parts) == 2:
+        return [(set_code, parts[0]), (set_code, parts[1])]
+    if len(parts) == 3 and _SET_CODE_RE.fullmatch(parts[1].upper()):
+        return [(set_code, parts[0]), (parts[1].upper(), parts[2])]
+    return []
+
+
 def apply_double_sided_upgrades(
     inventory: "list[SellerListing]",
-    name_index: "dict[tuple[str, str], dict]",
+    number_index: "dict[tuple[str, str], dict]",
     variant_index: "dict",
     pricing_config: PricingConfig,
     client: "ManaPoolClient",
     dry_run: bool = False,
-    number_index: "dict[tuple[str, str], dict] | None" = None,
 ) -> list[DoubleSidedUpgrade]:
     """For each double-sided token listing, treat DFT + each face as three alternatives
     and pick the one with the highest suggested list price (computed by the same pricing
@@ -441,9 +464,11 @@ def apply_double_sided_upgrades(
     anything identifying the pairing). What IS unique per pairing is the listing's
     compound collector `number` (e.g. "2-7" — confirmed live: the two halves are the
     two faces' own numbers in ascending order, not front-then-back, so don't assume
-    position). When present, number_index resolves each half independently and exactly;
-    this is preferred whenever available. Falls back to name_index (which can pick an
-    arbitrary printing when the name is reused) only when no usable number is present.
+    position; see parse_dft_number() for cross-set pairings). number_index resolves each
+    half to its exact printing, and the record's name must match one of the faces. A
+    relist has to keep the exact printing, so a listing whose faces can't be resolved
+    this way is skipped — never matched by name, which picks an arbitrary printing
+    whenever the sheet reuses the name.
     """
     from collections import defaultdict
 
@@ -479,8 +504,6 @@ def apply_double_sided_upgrades(
         )
         return rec.new_price_usd
 
-    number_index = number_index or {}
-
     # Phase 1: identify all upgrades — no API calls yet
     upgrades: list[DoubleSidedUpgrade] = []
     for listing in inventory:
@@ -502,28 +525,23 @@ def apply_double_sided_upgrades(
             current_price=listing.price_usd,
         )
 
-        # Resolve each face to its exact catalog record — see the compound-number
-        # explanation in the docstring above. number_parts holds both halves in
-        # whatever order ManaPool returned them; each is looked up independently, so
-        # order never matters. Track (face_name, record) explicitly rather than
-        # trusting the record to carry its own "name" — the number-based lookup
-        # doesn't know the name in advance so must read it from the record, but the
-        # name-based fallback already knows it from the lookup key itself.
-        number_parts = [n.strip() for n in listing.number.split("-")] if listing.number else []
+        # Resolve each face to its exact printing via the compound number — see the
+        # docstring. Each half is looked up independently, so order never matters.
+        # A relist must keep the exact printing, so there is deliberately no name-
+        # based fallback: a token sheet reuses names across printings, and a name
+        # lookup would silently pick one of them.
+        face_names = {f.lower() for f in faces}
         face_records: list[tuple[str, dict]] = []
-        if len(number_parts) == 2 and all(number_parts):
-            for n in number_parts:
-                record = number_index.get((listing.set_code, n))
-                if record is not None:
-                    face_records.append((record.get("name", ""), record))
+        for face_set, face_number in parse_dft_number(listing.number, listing.set_code):
+            record = number_index.get((face_set, face_number))
+            if record is not None and str(record.get("name", "")).lower() in face_names:
+                face_records.append((record.get("name", ""), record))
         if not face_records:
-            # No usable compound number (older/incomplete listing data) — fall back to
-            # same-name lookup, which can pick an arbitrary printing if this set reuses
-            # the name across several products.
-            for face in faces:
-                record = name_index.get((listing.set_code, face))
-                if record is not None:
-                    face_records.append((face, record))
+            log.warning(
+                "Skipping relist check for [%s] '%s' #%s: can't resolve its faces to "
+                "exact printings", listing.set_code, listing.card_name, listing.number or "?",
+            )
+            continue
 
         best_scryfall_id: Optional[str] = None
         best_face_name: Optional[str] = None
@@ -663,7 +681,7 @@ def run_pricing_update(
     dry_run: bool = False,
 ) -> list[PriceRecommendation]:
     """Load catalog, fetch seller inventory, compute + apply price updates."""
-    from manabot.api.manapool_catalog import build_name_index, build_number_index, build_variant_index, load_catalog
+    from manabot.api.manapool_catalog import build_number_index, build_variant_index, load_catalog
     from manabot.api.tcgtracking import TCGTrackingClient
     from manabot.db import (
         get_last_sales_sync, log_price_update, record_sales,
@@ -691,13 +709,17 @@ def run_pricing_update(
 
     inventory_ids = {listing.scryfall_id for listing in our_inventory}
 
-    # For double-sided tokens, also pull same-set single-sided face records so we can
-    # compare prices and relist if a face is worth more on its own.
+    # For double-sided tokens, also pull the single-sided face records so we can
+    # compare prices and relist if a face is worth more on its own. A face can be
+    # printed in another token set (compound number "12-TFRA-5"), so load each face
+    # name from every set its number names; the number lookup picks the exact one.
     dft_face_lookups: set[tuple[str, str]] = set()
     for listing in our_inventory:
         if "//" in listing.card_name:
+            face_sets = {listing.set_code} | {s for s, _ in parse_dft_number(listing.number, listing.set_code)}
             for face in listing.card_name.split("//"):
-                dft_face_lookups.add((listing.set_code, face.strip()))
+                for face_set in face_sets:
+                    dft_face_lookups.add((face_set, face.strip()))
 
     catalog_cache = Path(getattr(config, "catalog_cache_path", "data/manapool_catalog.json.gz"))
     log.info("Loading catalog (filtering to %d inventory IDs)...", len(inventory_ids))
@@ -709,11 +731,9 @@ def run_pricing_update(
     variant_index = build_variant_index(records)
     log.info("Catalog indexed: %d variants", len(variant_index))
 
-    name_index = build_name_index(records)
-    number_index = build_number_index(records)
     upgrades = apply_double_sided_upgrades(
-        our_inventory, name_index, variant_index, pricing_config, client, dry_run=dry_run,
-        number_index=number_index,
+        our_inventory, build_number_index(records), variant_index, pricing_config, client,
+        dry_run=dry_run,
     )
     # Remove relisted listings from the pricing loop — they no longer exist on ManaPool
     if not dry_run and upgrades:

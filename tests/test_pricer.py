@@ -299,7 +299,7 @@ def test_no_data_without_tcg_or_catalog():
 
 from unittest.mock import MagicMock, patch
 from manabot.models import SellerListing
-from manabot.pricer import apply_double_sided_upgrades, DoubleSidedUpgrade, PricingConfig
+from manabot.pricer import apply_double_sided_upgrades, parse_dft_number, DoubleSidedUpgrade, PricingConfig
 
 
 def _seller_listing(
@@ -333,25 +333,29 @@ _TOKEN_VARIANT = [{"product_type": "mtg_token", "condition_id": "NM", "finish_id
 _SINGLE_VARIANT = [{"product_type": "mtg_single", "condition_id": "NM", "finish_id": "NF", "language_id": "EN"}]
 
 
+def _face(name: str, scryfall_id: str, cents: int, variants=None) -> dict:
+    return {"name": name, "scryfall_id": scryfall_id, "price_market": cents,
+            "price_market_foil": None, "variants": variants or _TOKEN_VARIANT}
+
+
+def _tbfz_rogue_index():
+    """TBFZ 'Faerie Rogue // Thopter' is #3-11: Faerie Rogue #3 ($1.20), Thopter #11 ($0.15)."""
+    return {
+        ("TBFZ", "3"): _face("Faerie Rogue", "single-456", 120),
+        ("TBFZ", "11"): _face("Thopter", "single-789", 15),
+    }
+
+
+def _rogue_dft(**kw) -> SellerListing:
+    kw.setdefault("scryfall_id", "")
+    kw.setdefault("number", "3-11")
+    return _seller_listing("Faerie Rogue // Thopter", "TBFZ", **kw)
+
+
 def test_double_sided_upgrade_detected_when_face_worth_more():
     """Single-sided face with higher market price triggers an upgrade."""
-    inventory = [_seller_listing("Faerie Rogue // Thopter", "TBFZ", scryfall_id="dft-123")]
-    name_index = {
-        ("TBFZ", "Faerie Rogue // Thopter"): {
-            "scryfall_id": "dft-123", "price_market": 20, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TBFZ", "Faerie Rogue"): {
-            "scryfall_id": "single-456", "price_market": 120, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TBFZ", "Thopter"): {
-            "scryfall_id": "single-789", "price_market": 15, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-    }
     client = MagicMock()
-    upgrades = apply_double_sided_upgrades(inventory, name_index, {}, PricingConfig(), client, dry_run=True)
+    upgrades = apply_double_sided_upgrades([_rogue_dft()], _tbfz_rogue_index(), {}, PricingConfig(), client, dry_run=True)
 
     assert len(upgrades) == 1
     assert upgrades[0].upgrade_name == "Faerie Rogue"
@@ -364,23 +368,12 @@ def test_double_sided_upgrade_detected_when_face_worth_more():
 
 def test_double_sided_upgrade_picks_best_face():
     """When both faces are worth more than the DFT, the higher-priced face wins."""
-    inventory = [_seller_listing("Spirit // Soldier", "TMOC", scryfall_id="dft-abc")]
-    name_index = {
-        ("TMOC", "Spirit // Soldier"): {
-            "scryfall_id": "dft-abc", "price_market": 10, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TMOC", "Spirit"): {
-            "scryfall_id": "spirit-id", "price_market": 50, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TMOC", "Soldier"): {
-            "scryfall_id": "soldier-id", "price_market": 80, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
+    inventory = [_seller_listing("Spirit // Soldier", "TMOC", scryfall_id="", number="4-9")]
+    number_index = {
+        ("TMOC", "4"): _face("Spirit", "spirit-id", 50),
+        ("TMOC", "9"): _face("Soldier", "soldier-id", 80),
     }
-    client = MagicMock()
-    upgrades = apply_double_sided_upgrades(inventory, name_index, {}, PricingConfig(), client, dry_run=True)
+    upgrades = apply_double_sided_upgrades(inventory, number_index, {}, PricingConfig(), MagicMock(), dry_run=True)
 
     assert len(upgrades) == 1
     assert upgrades[0].upgrade_name == "Soldier"
@@ -390,41 +383,17 @@ def test_double_sided_upgrade_picks_best_face():
 def test_double_sided_no_upgrade_when_face_cheaper():
     """If neither face's suggested price exceeds the DFT's listing price, no upgrade."""
     # DFT listed at $2.00 (the price we'd lose by delisting it); face market=$1.20
-    inventory = [_seller_listing("Faerie Rogue // Thopter", "TBFZ", scryfall_id="dft-123", price_usd=2.00)]
-    name_index = {
-        ("TBFZ", "Faerie Rogue // Thopter"): {
-            "scryfall_id": "dft-123", "price_market": 200, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TBFZ", "Faerie Rogue"): {
-            "scryfall_id": "single-456", "price_market": 120, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-    }
-    client = MagicMock()
-    upgrades = apply_double_sided_upgrades(inventory, name_index, {}, PricingConfig(), client, dry_run=True)
+    upgrades = apply_double_sided_upgrades(
+        [_rogue_dft(price_usd=2.00)], _tbfz_rogue_index(), {}, PricingConfig(), MagicMock(), dry_run=True,
+    )
     assert len(upgrades) == 0
 
 
 def test_double_sided_upgrade_live_calls_delete_then_create():
     """In live mode, delete the DFT listing then create the single-sided listing."""
-    listing = _seller_listing(
-        "Faerie Rogue // Thopter", "TBFZ",
-        scryfall_id="dft-123", inventory_id="inv-abc",
-        quantity=3, price_usd=0.20,
-    )
-    name_index = {
-        ("TBFZ", "Faerie Rogue // Thopter"): {
-            "scryfall_id": "dft-123", "price_market": 20, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TBFZ", "Faerie Rogue"): {
-            "scryfall_id": "single-456", "price_market": 120, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-    }
+    listing = _rogue_dft(inventory_id="inv-abc", quantity=3, price_usd=0.20)
     client = MagicMock()
-    upgrades = apply_double_sided_upgrades([listing], name_index, {}, PricingConfig(), client, dry_run=False)
+    upgrades = apply_double_sided_upgrades([listing], _tbfz_rogue_index(), {}, PricingConfig(), client, dry_run=False)
 
     assert len(upgrades) == 1
     client.delete_seller_listing.assert_called_once_with(listing)
@@ -438,51 +407,75 @@ def test_double_sided_upgrade_live_calls_delete_then_create():
     )
 
 
-def test_double_sided_no_face_in_same_set():
-    """If neither face has a catalog entry in the same set, no upgrade."""
-    inventory = [_seller_listing("Faerie Rogue // Thopter", "TBFZ", scryfall_id="dft-123")]
-    name_index = {
-        ("TBFZ", "Faerie Rogue // Thopter"): {
-            "scryfall_id": "dft-123", "price_market": 20, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        # Faerie Rogue exists only in a different set
-        ("TZNC", "Faerie Rogue"): {
-            "scryfall_id": "single-456", "price_market": 120, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
+def test_double_sided_no_face_printing_in_catalog():
+    """If the faces' own printings aren't in the catalog, no upgrade -- even when the
+    same name exists elsewhere (a different set, or a different number)."""
+    number_index = {
+        ("TZNC", "3"): _face("Faerie Rogue", "other-set-rogue", 120),
+        ("TBFZ", "5"): _face("Faerie Rogue", "other-number-rogue", 120),
     }
-    client = MagicMock()
-    upgrades = apply_double_sided_upgrades(inventory, name_index, {}, PricingConfig(), client, dry_run=True)
+    upgrades = apply_double_sided_upgrades([_rogue_dft()], number_index, {}, PricingConfig(), MagicMock(), dry_run=True)
     assert len(upgrades) == 0
+
+
+def test_double_sided_number_resolving_to_a_different_card_is_ignored():
+    """A (set, number) hit whose name isn't one of the listing's faces is not that
+    face's printing (stale or mismatched data) -- never relist onto it."""
+    number_index = {("TBFZ", "3"): _face("Zombie", "zombie-3", 500)}
+    upgrades = apply_double_sided_upgrades([_rogue_dft()], number_index, {}, PricingConfig(), MagicMock(), dry_run=True)
+    assert len(upgrades) == 0
+
+
+def test_double_sided_blank_or_unparseable_number_is_skipped():
+    """Without a usable compound number the exact printing is unknown, so the
+    listing is left alone -- no name-based guess, no API calls."""
+    client = MagicMock()
+    for number in ("", "3", "3-", "3-11-12"):
+        upgrades = apply_double_sided_upgrades(
+            [_rogue_dft(number=number)], _tbfz_rogue_index(), {}, PricingConfig(), client, dry_run=False,
+        )
+        assert upgrades == [], number
+    client.delete_seller_listing.assert_not_called()
+    client.create_seller_listing.assert_not_called()
+
+
+def test_double_sided_cross_set_face_resolves_in_its_own_set():
+    """TFRC 'Gingerbrute Token // Jace' is #12-TFRA-5: Jace is TFRA #5, not a TFRC
+    card. Relist onto exactly that printing, never a same-name card in TFRC."""
+    listing = _seller_listing("Gingerbrute Token // Jace", "TFRC", scryfall_id="", number="12-TFRA-5")
+    number_index = {
+        ("TFRC", "12"): _face("Gingerbrute Token", "ginger-12", 10),
+        ("TFRA", "5"): _face("Jace", "jace-tfra-5", 300),
+        ("TFRC", "5"): _face("Jace", "wrong-jace-tfrc-5", 900),
+    }
+    upgrades = apply_double_sided_upgrades([listing], number_index, {}, PricingConfig(), MagicMock(), dry_run=True)
+    assert len(upgrades) == 1
+    assert upgrades[0].upgrade_scryfall_id == "jace-tfra-5"
+
+
+def test_parse_dft_number():
+    assert parse_dft_number("3-11", "tznc") == [("TZNC", "3"), ("TZNC", "11")]
+    assert parse_dft_number("12-TFRA-5", "TFRC") == [("TFRC", "12"), ("TFRA", "5")]
+    assert parse_dft_number("", "TFRC") == []
+    assert parse_dft_number("7", "TFRC") == []
+    assert parse_dft_number("3-11-12", "TFRC") == []
+    assert parse_dft_number("3--5", "TFRC") == []
 
 
 def test_single_sided_cards_skipped():
     """Non-DFT listings are ignored by the upgrade check."""
-    inventory = [_seller_listing("Lightning Bolt", "TST", scryfall_id="bolt-123")]
-    name_index = {
-        ("TST", "Lightning Bolt"): {"scryfall_id": "bolt-123", "price_market": 500, "variants": _SINGLE_VARIANT},
-    }
-    client = MagicMock()
-    upgrades = apply_double_sided_upgrades(inventory, name_index, {}, PricingConfig(), client, dry_run=True)
+    inventory = [_seller_listing("Lightning Bolt", "TST", scryfall_id="bolt-123", number="1")]
+    number_index = {("TST", "1"): _face("Lightning Bolt", "bolt-123", 500, _SINGLE_VARIANT)}
+    upgrades = apply_double_sided_upgrades(inventory, number_index, {}, PricingConfig(), MagicMock(), dry_run=True)
     assert len(upgrades) == 0
 
 
 def test_mdfc_spell_skipped_not_a_token():
     """MDFC spells (Sea Gate Restoration // Sea Gate, Reborn) must not be relisted."""
-    inventory = [_seller_listing("Sea Gate Restoration // Sea Gate, Reborn", "ZNR", scryfall_id="mdfc-999")]
-    name_index = {
-        ("ZNR", "Sea Gate Restoration // Sea Gate, Reborn"): {
-            "scryfall_id": "mdfc-999", "price_market": 4200, "price_market_foil": None,
-            "variants": _SINGLE_VARIANT,  # <-- mtg_single, not mtg_token
-        },
-        ("ZNR", "Sea Gate Restoration"): {
-            "scryfall_id": "face-111", "price_market": 5000, "price_market_foil": None,
-            "variants": _SINGLE_VARIANT,
-        },
-    }
+    inventory = [_seller_listing("Sea Gate Restoration // Sea Gate, Reborn", "ZNR", scryfall_id="mdfc-999", number="1-2")]
+    number_index = {("ZNR", "1"): _face("Sea Gate Restoration", "face-111", 5000, _SINGLE_VARIANT)}
     client = MagicMock()
-    upgrades = apply_double_sided_upgrades(inventory, name_index, {}, PricingConfig(), client, dry_run=True)
+    upgrades = apply_double_sided_upgrades(inventory, number_index, {}, PricingConfig(), client, dry_run=True)
     assert len(upgrades) == 0
     client.delete_seller_listing.assert_not_called()
 
@@ -493,25 +486,11 @@ def test_double_sided_upgrade_restores_listing_when_create_fails():
     delete_seller_listing() is just a PUT that zeroes price/quantity (ManaPool has no
     real DELETE endpoint), a failed create must restore the original DFT listing via
     that same PUT mechanism rather than leaving the stock gone."""
-    listing = _seller_listing(
-        "Faerie Rogue // Thopter", "TBFZ",
-        scryfall_id="dft-123", inventory_id="inv-abc",
-        quantity=3, price_usd=0.20,
-    )
-    name_index = {
-        ("TBFZ", "Faerie Rogue // Thopter"): {
-            "scryfall_id": "dft-123", "price_market": 20, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TBFZ", "Faerie Rogue"): {
-            "scryfall_id": "single-456", "price_market": 120, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-    }
+    listing = _rogue_dft(inventory_id="inv-abc", quantity=3, price_usd=0.20)
     client = MagicMock()
     client.create_seller_listing.side_effect = Exception("HTTP 405 Method Not Allowed")
 
-    upgrades = apply_double_sided_upgrades([listing], name_index, {}, PricingConfig(), client, dry_run=False)
+    upgrades = apply_double_sided_upgrades([listing], _tbfz_rogue_index(), {}, PricingConfig(), client, dry_run=False)
 
     assert len(upgrades) == 1
     client.delete_seller_listing.assert_called_once_with(listing)
@@ -524,27 +503,13 @@ def test_double_sided_upgrade_logs_manual_recovery_when_restore_also_fails():
     """If even the restore PUT fails, the listing really is unrecoverable automatically
     -- must not raise (would crash the whole pricing run over one card) and must not
     claim success; the 'manual recovery' log path is the last resort, not the default."""
-    listing = _seller_listing(
-        "Faerie Rogue // Thopter", "TBFZ",
-        scryfall_id="dft-123", inventory_id="inv-abc",
-        quantity=3, price_usd=0.20,
-    )
-    name_index = {
-        ("TBFZ", "Faerie Rogue // Thopter"): {
-            "scryfall_id": "dft-123", "price_market": 20, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TBFZ", "Faerie Rogue"): {
-            "scryfall_id": "single-456", "price_market": 120, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-    }
+    listing = _rogue_dft(inventory_id="inv-abc", quantity=3, price_usd=0.20)
     client = MagicMock()
     client.create_seller_listing.side_effect = Exception("HTTP 405 Method Not Allowed")
     client.update_seller_listing_price.side_effect = Exception("restore also failed")
 
     # Must not raise -- one card's total failure shouldn't kill the whole pricing run.
-    upgrades = apply_double_sided_upgrades([listing], name_index, {}, PricingConfig(), client, dry_run=False)
+    upgrades = apply_double_sided_upgrades([listing], _tbfz_rogue_index(), {}, PricingConfig(), client, dry_run=False)
     assert len(upgrades) == 1
     client.update_seller_listing_price.assert_called_once_with(listing, listing.price_usd, listing.quantity)
 
@@ -553,28 +518,12 @@ def test_double_sided_upgrade_restores_all_merged_dfts_on_update_failure():
     """When multiple DFT listings consolidate into one target and the final
     update_seller_listing_price (merging into an existing target listing) fails, every
     deleted DFT in the group must be restored, not just one."""
-    listing_a = _seller_listing(
-        "Faerie Rogue // Thopter", "TBFZ", scryfall_id="dft-123",
-        inventory_id="inv-a", product_id="prod-a", quantity=2, price_usd=0.20,
-    )
-    listing_b = _seller_listing(
-        "Faerie Rogue // Thopter", "TBFZ", scryfall_id="dft-123",
-        inventory_id="inv-b", product_id="prod-b", quantity=5, price_usd=0.18,
-    )
+    listing_a = _rogue_dft(inventory_id="inv-a", product_id="prod-a", quantity=2, price_usd=0.20)
+    listing_b = _rogue_dft(inventory_id="inv-b", product_id="prod-b", quantity=5, price_usd=0.18)
     existing_target = _seller_listing(
-        "Faerie Rogue", "TBFZ", scryfall_id="single-456",
+        "Faerie Rogue", "TBFZ", scryfall_id="single-456", number="3",
         inventory_id="inv-existing", product_id="prod-existing", quantity=10, price_usd=1.00,
     )
-    name_index = {
-        ("TBFZ", "Faerie Rogue // Thopter"): {
-            "scryfall_id": "dft-123", "price_market": 20, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-        ("TBFZ", "Faerie Rogue"): {
-            "scryfall_id": "single-456", "price_market": 120, "price_market_foil": None,
-            "variants": _TOKEN_VARIANT,
-        },
-    }
     client = MagicMock()
 
     def _update_side_effect(target_listing, price, qty):
@@ -585,7 +534,7 @@ def test_double_sided_upgrade_restores_all_merged_dfts_on_update_failure():
     client.update_seller_listing_price.side_effect = _update_side_effect
 
     upgrades = apply_double_sided_upgrades(
-        [listing_a, listing_b, existing_target], name_index, {}, PricingConfig(), client, dry_run=False,
+        [listing_a, listing_b, existing_target], _tbfz_rogue_index(), {}, PricingConfig(), client, dry_run=False,
     )
 
     assert len(upgrades) == 2
@@ -607,95 +556,43 @@ def test_double_sided_upgrade_restores_all_merged_dfts_on_update_failure():
 #
 # Regression for a real production incident: a token sheet ("Edge of Eternities
 # Tokens") reuses the generic name "Lander" across five distinct printings (numbers
-# 4/5/6/7/8), each pairing with different front faces. build_name_index() collapses
-# same-name records to one arbitrary "winner", so every "* // Lander" DFT listing was
-# resolving to the SAME wrong scryfall_id regardless of which Lander it actually
-# printed with -- multiple unrelated DFTs got merged into one target_group, and the
-# reported quantity (deleted_qty, summed across the whole wrongly-merged group) didn't
-# match any single card the seller could point to. The DFT listing's own scryfall_id
-# is no help either -- ManaPool sets it to the FRONT face's own id, carrying no
-# information about which back face it's paired with. The fix: use the listing's
-# compound `number` field (e.g. "2-7") to resolve each face via number_index instead
-# -- collector numbers ARE unique per printing, unlike name.
+# 4/5/6/7/8), each pairing with different front faces. Resolving faces by name
+# collapsed every "* // Lander" DFT onto one arbitrary Lander. Faces are resolved
+# only via the listing's compound `number` (e.g. "2-7"), since collector numbers
+# are unique per printing; the name-based fallback was removed (2026-11-22) so a
+# relist can never land on a different printing.
 # ---------------------------------------------------------------------------
 
 def _lander_number_index():
     """Five distinct 'Lander' printings sharing one name, real TEOE numbers/scryfall_ids."""
     return {
-        ("TEOE", "4"): {"name": "Lander", "scryfall_id": "lander-4", "price_market": 40, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "5"): {"name": "Lander", "scryfall_id": "lander-5", "price_market": 50, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "6"): {"name": "Lander", "scryfall_id": "lander-6", "price_market": 60, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "7"): {"name": "Lander", "scryfall_id": "lander-7", "price_market": 70, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "8"): {"name": "Lander", "scryfall_id": "lander-8", "price_market": 80, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "2"): {"name": "Human Soldier", "scryfall_id": "human-soldier-2", "price_market": 5, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "10"): {"name": "Robot", "scryfall_id": "robot-10", "price_market": 5, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-    }
-
-
-def _lander_name_index_bug():
-    """What build_name_index() actually produces for this data: one arbitrary
-    'winner' per name (highest market price -- Lander #8 here), discarding the rest.
-    Used to prove the fallback path alone reproduces the bug; number_index fixes it."""
-    return {
-        ("TEOE", "Lander"): {"name": "Lander", "scryfall_id": "lander-8", "price_market": 80, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "Human Soldier"): {"name": "Human Soldier", "scryfall_id": "human-soldier-2", "price_market": 5, "price_market_foil": None, "variants": _TOKEN_VARIANT},
-        ("TEOE", "Robot"): {"name": "Robot", "scryfall_id": "robot-10", "price_market": 5, "price_market_foil": None, "variants": _TOKEN_VARIANT},
+        ("TEOE", "4"): _face("Lander", "lander-4", 40),
+        ("TEOE", "5"): _face("Lander", "lander-5", 50),
+        ("TEOE", "6"): _face("Lander", "lander-6", 60),
+        ("TEOE", "7"): _face("Lander", "lander-7", 70),
+        ("TEOE", "8"): _face("Lander", "lander-8", 80),
+        ("TEOE", "2"): _face("Human Soldier", "human-soldier-2", 5),
+        ("TEOE", "10"): _face("Robot", "robot-10", 5),
     }
 
 
 def test_double_sided_upgrade_resolves_correct_printing_via_compound_number():
-    """Three distinct 'Human Soldier // Lander' printings (numbers 2-4, 2-7, 2-8) all
-    share the same (front-face) scryfall_id -- number_index must resolve each to its
-    own distinct Lander, not collapse them to one."""
-    listing_2_4 = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
-        inventory_id="inv-2-4", product_id="prod-2-4", number="2-4", quantity=1, price_usd=0.15,
-    )
-    listing_2_7 = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
-        inventory_id="inv-2-7", product_id="prod-2-7", number="2-7", quantity=2, price_usd=0.15,
-    )
-    listing_2_8 = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
-        inventory_id="inv-2-8", product_id="prod-2-8", number="2-8", quantity=1, price_usd=0.15,
-    )
-    client = MagicMock()
+    """Three distinct 'Human Soldier // Lander' printings (numbers 2-4, 2-7, 2-8) must
+    each resolve to their own Lander, not collapse onto one."""
+    listings = [
+        _seller_listing(
+            "Human Soldier // Lander", "TEOE", scryfall_id="",
+            inventory_id=f"inv-{n}", product_id=f"prod-{n}", number=n, quantity=1, price_usd=0.15,
+        )
+        for n in ("2-4", "2-7", "2-8")
+    ]
     upgrades = apply_double_sided_upgrades(
-        [listing_2_4, listing_2_7, listing_2_8],
-        _lander_name_index_bug(), {}, PricingConfig(), client, dry_run=True,
-        number_index=_lander_number_index(),
+        listings, _lander_number_index(), {}, PricingConfig(), MagicMock(), dry_run=True,
     )
 
     assert len(upgrades) == 3
-    by_inventory_id = {u.listing.inventory_id: u for u in upgrades}
-    assert by_inventory_id["inv-2-4"].upgrade_scryfall_id == "lander-4"
-    assert by_inventory_id["inv-2-7"].upgrade_scryfall_id == "lander-7"
-    assert by_inventory_id["inv-2-8"].upgrade_scryfall_id == "lander-8"
-    # None of them collapsed to the name-index "winner" (lander-8) except the one
-    # that's genuinely supposed to resolve there.
-    assert by_inventory_id["inv-2-4"].upgrade_scryfall_id != "lander-8"
-    assert by_inventory_id["inv-2-7"].upgrade_scryfall_id != "lander-8"
-
-
-def test_double_sided_upgrade_without_number_index_reproduces_the_bug():
-    """Sanity check that the test fixtures above actually model the real incident:
-    without number_index, all three DFTs collapse onto the SAME wrong scryfall_id via
-    the name-index fallback -- confirming the fix (not the test data) is what's load-bearing."""
-    listing_2_4 = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
-        inventory_id="inv-2-4", number="2-4", quantity=1, price_usd=0.15,
-    )
-    listing_2_7 = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
-        inventory_id="inv-2-7", number="2-7", quantity=2, price_usd=0.15,
-    )
-    client = MagicMock()
-    upgrades = apply_double_sided_upgrades(
-        [listing_2_4, listing_2_7], _lander_name_index_bug(), {}, PricingConfig(), client, dry_run=True,
-        number_index=None,  # simulates the pre-fix call signature
-    )
-    # Both wrongly resolve to the same (arbitrary "highest price") Lander.
-    assert {u.upgrade_scryfall_id for u in upgrades} == {"lander-8"}
+    by_inventory_id = {u.listing.inventory_id: u.upgrade_scryfall_id for u in upgrades}
+    assert by_inventory_id == {"inv-2-4": "lander-4", "inv-2-7": "lander-7", "inv-2-8": "lander-8"}
 
 
 def test_double_sided_upgrade_groups_by_resolved_printing_not_front_face():
@@ -704,22 +601,21 @@ def test_double_sided_upgrade_groups_by_resolved_printing_not_front_face():
     group (that's correct, not a bug), while a third listing targeting Lander #8 must
     stay in its own separate group."""
     human_soldier_2_7 = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
+        "Human Soldier // Lander", "TEOE", scryfall_id="",
         inventory_id="inv-hs-2-7", product_id="prod-hs-2-7", number="2-7", quantity=2, price_usd=0.15,
     )
     robot_7_10 = _seller_listing(
-        "Robot // Lander", "TEOE", scryfall_id="robot-10",
+        "Robot // Lander", "TEOE", scryfall_id="",
         inventory_id="inv-robot-7-10", product_id="prod-robot-7-10", number="7-10", quantity=1, price_usd=0.15,
     )
     human_soldier_2_8 = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
+        "Human Soldier // Lander", "TEOE", scryfall_id="",
         inventory_id="inv-hs-2-8", product_id="prod-hs-2-8", number="2-8", quantity=3, price_usd=0.15,
     )
     client = MagicMock()
     upgrades = apply_double_sided_upgrades(
         [human_soldier_2_7, robot_7_10, human_soldier_2_8],
-        _lander_name_index_bug(), {}, PricingConfig(), client, dry_run=False,
-        number_index=_lander_number_index(),
+        _lander_number_index(), {}, PricingConfig(), client, dry_run=False,
     )
     assert len(upgrades) == 3
 
@@ -730,24 +626,6 @@ def test_double_sided_upgrade_groups_by_resolved_printing_not_front_face():
     # Lander #8 stayed separate, with only its own quantity.
     assert by_scryfall["lander-8"] == 3
     assert len(create_calls) == 2
-
-
-def test_double_sided_upgrade_malformed_number_falls_back_to_name_index():
-    """A listing with no usable compound number (blank, or not exactly two parts)
-    falls back to the old name-based lookup rather than silently finding nothing."""
-    listing = _seller_listing(
-        "Human Soldier // Lander", "TEOE", scryfall_id="human-soldier-2",
-        inventory_id="inv-1", number="",  # no number data at all
-        quantity=1, price_usd=0.15,
-    )
-    client = MagicMock()
-    upgrades = apply_double_sided_upgrades(
-        [listing], _lander_name_index_bug(), {}, PricingConfig(), client, dry_run=True,
-        number_index=_lander_number_index(),
-    )
-    assert len(upgrades) == 1
-    # Falls back to whatever build_name_index() picked -- not a crash, not silently dropped.
-    assert upgrades[0].upgrade_scryfall_id == "lander-8"
 
 
 # ---------------------------------------------------------------------------
