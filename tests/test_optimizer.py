@@ -1632,3 +1632,22 @@ def test_run_optimizer_raises_quota_exhausted_instead_of_long_sleep(mp_client, m
     assert exc.value.reset_in_s == 320
     assert waits == []
     assert len(resp_mock.calls) == 1
+
+
+def test_cart_card_list_sums_listings_per_card_front_face():
+    from manabot.optimizer import cart_card_list
+
+    class _Client:
+        def get_inventory_details(self, ids):
+            names = {"a": "Big Score", "b": "Big Score", "c": "Glóin the Mighty // Easy Pickings"}
+            return [{"id": i, "product": {"single": {"name": names[i]}}} for i in ids if i in names]
+
+    result = CartResult(items=[], raw_cart=[
+        {"inventory_id": "a", "quantity_selected": 1},
+        {"inventory_id": "b", "quantity_selected": 1},
+        {"inventory_id": "c", "quantity_selected": 2},
+        {"inventory_id": "zz", "quantity_selected": 1},
+    ], subtotal_usd=0, shipping_usd=0, fees_usd=0, total_usd=0, value_budget_usd=0, net_value_usd=0)
+    assert cart_card_list(result, _Client()) == [
+        (1, "(inventory zz)"), (2, "Big Score"), (2, "Glóin the Mighty"),
+    ]

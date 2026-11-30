@@ -479,6 +479,26 @@ def _attach_actual_costs(result: CartResult, client: ManaPoolClient) -> None:
     result.item_costs = costs
 
 
+def cart_card_list(result: CartResult, client: ManaPoolClient) -> list[tuple[int, str]]:
+    """(quantity, card name) per card in the cart, from the optimizer's own lines: what
+    it actually selected, summed across listings. Names are ManaPool's, front face only
+    for two-faced cards (what card list importers expect). Lines whose listing can't
+    be looked up fall back to the inventory id, so nothing is silently dropped."""
+    lines = [l for l in result.raw_cart if l.get("inventory_id")]
+    ids = [l["inventory_id"] for l in lines]
+    names: dict[str, str] = {}
+    for i in range(0, len(ids), _INVENTORY_LOOKUP_BATCH):
+        for d in client.get_inventory_details(ids[i:i + _INVENTORY_LOOKUP_BATCH]):
+            name = (((d.get("product") or {}).get("single") or {}).get("name") or "").strip()
+            if d.get("id") and name:
+                names[d["id"]] = name.split(" // ")[0]
+    totals: dict[str, int] = {}
+    for line in lines:
+        name = names.get(line["inventory_id"], f"(inventory {line['inventory_id']})")
+        totals[name] = totals.get(name, 0) + int(line.get("quantity_selected") or 1)
+    return sorted(((q, n) for n, q in totals.items()), key=lambda t: t[1].casefold())
+
+
 def _fee_rate(result: CartResult) -> float:
     return result.fees_usd / result.subtotal_usd if result.subtotal_usd > 0 else 0.0
 
