@@ -10,6 +10,7 @@ Match fetched price listings against buy list items through a multi-stage filter
 from __future__ import annotations
 
 import re
+import unicodedata
 import logging
 from typing import Optional
 
@@ -79,6 +80,10 @@ def _match_item(
         candidates = by_scryfall_id.get(item.scryfall_id, [])
     else:
         candidates = by_name.get(_normalize_name(item.card_name), [])
+        # A buy list row may spell out both faces ("Front // Back") where the listing
+        # uses another back-face name or the front alone; the front face decides.
+        if not candidates and "//" in item.card_name:
+            candidates = by_name.get(_normalize_name(item.card_name.split("//")[0]), [])
 
     # Stage 2: Set filter
     if item.allowed_sets:
@@ -130,7 +135,11 @@ def _condition_qualifies(listing_condition: Condition, min_condition: Condition)
 
 
 def _normalize_name(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """Match key for a card name: accents folded (ManaPool and Scryfall spell
+    "Dáin Ironfoot"; buy lists often type "Dain"), case and punctuation dropped."""
+    folded = unicodedata.normalize("NFKD", name)
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]", "", folded.lower())
 
 
 def _filter_in_universe(

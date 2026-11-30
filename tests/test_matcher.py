@@ -107,6 +107,27 @@ def test_dfc_full_name_also_matches():
 
 
 
+def test_name_match_ignores_accents():
+    """Buy lists type "Dain Ironfoot"; ManaPool spells it "Dáin Ironfoot" (live, 2026-11-30)."""
+    listing = make_listing(name="Dáin Ironfoot", scryfall_id="dain-id")
+    item = make_item(card_name="Dain Ironfoot", scryfall_id=None)
+    assert match([item], [listing])[0].status == MatchStatus.MATCHED
+
+
+def test_name_match_ignores_accents_and_case_against_dfc_front_face():
+    listing = make_listing(name="Glóin the Mighty // Easy Pickings", scryfall_id="gloin-id")
+    item = make_item(card_name="Gloin the MIghty", scryfall_id=None)
+    assert match([item], [listing])[0].status == MatchStatus.MATCHED
+
+
+def test_buylist_full_dfc_name_falls_back_to_front_face():
+    """A row naming both faces matches by its front face when the listing's back-face
+    text differs (or the listing carries the front face only)."""
+    listing = make_listing(name="Delver of Secrets", scryfall_id="delver-id")
+    item = make_item(card_name="Delver of Secrets // Insectile Aberration", scryfall_id=None)
+    assert match([item], [listing])[0].status == MatchStatus.MATCHED
+
+
 def test_double_sided_token_without_scryfall_id_does_not_match_real_card():
     """Regression (2026-11-30): ManaPool lists double-sided tokens with no scryfall_id.
     Via the front-face alias, 'Fanatic of Rhonas // Elemental' [TMH3] matched a buy

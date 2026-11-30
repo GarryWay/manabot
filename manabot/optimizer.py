@@ -50,6 +50,7 @@ from manabot.models import (
     PriceListing,
     _CONDITION_RANK,
 )
+from manabot.matcher import _normalize_name
 from manabot.api.manapool import (
     ManaPool409Error,
     ManaPoolAPIError,
@@ -421,8 +422,9 @@ _INVENTORY_LOOKUP_BATCH = 50
 
 
 def _norm_name(name: str) -> str:
-    """Card name key for matching cart lines to request items (front face, casefolded)."""
-    return name.split(" // ")[0].strip().casefold()
+    """Card name key for matching cart lines to request items (front face, accents
+    and case folded)."""
+    return _normalize_name(name.split("//")[0])
 
 
 def _attach_actual_costs(result: CartResult, client: ManaPoolClient) -> None:

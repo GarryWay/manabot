@@ -40,7 +40,7 @@ def schedule_daily_price_update(config: Config) -> None:
     from manabot.db import open_db
     from manabot.forecast.history import run_history_ingest
     from manabot.pricer import bounds_report, pricing_config_from, run_pricing_update, write_bounds_report
-    from manabot.reporter.discord import send_bounds_report
+    from manabot.reporter.discord import send_bounds_report, send_buylist_name_report
 
     tz = ZoneInfo(config.pricer_schedule_timezone)
 
@@ -91,6 +91,7 @@ def schedule_daily_price_update(config: Config) -> None:
                 )
             if not corrected and not unresolved:
                 log.info("Buy list name validation: all names OK.")
+            send_buylist_name_report(changes, config.discord_webhook_url)
         except Exception:
             log.exception("Buy list name validation job failed")
 

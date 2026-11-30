@@ -737,6 +737,50 @@ def test_validate_and_fix_names_flags_unresolved_name_without_changing_it(tmp_pa
     assert path.read_bytes() == before  # nothing to safely correct it to
 
 
+def test_validate_and_fix_names_accepts_front_face_of_two_faced_card(tmp_path):
+    path = tmp_path / "bl.csv"
+    append_to_buylist(path, _make_item(card_name="Glóin the Mighty"))
+    append_to_buylist(path, _make_item(card_name="Bala Ged Recovery // Bala Ged Sanctuary"))
+    client = _StubScryfallClient(by_name={
+        "Glóin the Mighty": "Glóin the Mighty // Easy Pickings",
+        "Bala Ged Recovery // Bala Ged Sanctuary": "Bala Ged Recovery // Bala Ged Sanctuary",
+    })
+    before = path.read_bytes()
+
+    assert validate_and_fix_names(path, client) == []
+    assert path.read_bytes() == before
+
+
+def test_validate_and_fix_names_corrects_typo_to_front_face_with_accents(tmp_path):
+    path = tmp_path / "bl.csv"
+    append_to_buylist(path, _make_item(card_name="Gloin the MIghty"))
+    append_to_buylist(path, _make_item(card_name="Dain Ironfoot"))
+    client = _StubScryfallClient(by_name={
+        "Gloin the MIghty": "Glóin the Mighty // Easy Pickings",
+        "Dain Ironfoot": "Dáin Ironfoot",
+    })
+
+    changes = validate_and_fix_names(path, client)
+
+    assert [(c["card_name"], c["new_name"]) for c in changes] == [
+        ("Gloin the MIghty", "Glóin the Mighty"),
+        ("Dain Ironfoot", "Dáin Ironfoot"),
+    ]
+    assert [i.card_name for i in load_buylist(path)] == ["Glóin the Mighty", "Dáin Ironfoot"]
+
+
+def test_validate_and_fix_names_keeps_both_faces_when_row_names_both(tmp_path):
+    """A split card's front half can be another card ("Bind" vs "Bind // Liberate"), so a
+    row that spells out both faces is corrected to the full name."""
+    path = tmp_path / "bl.csv"
+    append_to_buylist(path, _make_item(card_name="Bind // Liberat"))
+    client = _StubScryfallClient(by_name={"Bind // Liberat": "Bind // Liberate"})
+
+    changes = validate_and_fix_names(path, client)
+
+    assert changes[0]["new_name"] == "Bind // Liberate"
+
+
 def test_validate_and_fix_names_pinned_lookup_failure_leaves_row_unchanged(tmp_path):
     """A stale/deleted scryfall_id shouldn't blow up the whole run — just skip that row."""
     path = tmp_path / "bl.csv"

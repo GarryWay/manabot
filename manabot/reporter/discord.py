@@ -116,3 +116,55 @@ def send_bounds_report(
         log.info("Discord sell rules review sent.")
     except requests.RequestException as e:
         log.warning("Discord sell rules review failed: %s", e)
+
+
+def send_buylist_name_report(
+    changes: list[dict[str, str]],
+    webhook_url: str,
+    dry_run: bool = False,
+) -> None:
+    """Post the nightly buy list name check: names corrected to Scryfall's spelling, and
+    names Scryfall couldn't resolve (those rows can't match any listing until fixed).
+
+    changes is validate_and_fix_names()'s return value."""
+    corrected = [c for c in changes if c["action"] == "corrected"]
+    unresolved = [c for c in changes if c["action"] == "unresolved"]
+    if not corrected and not unresolved:
+        return
+    if not webhook_url:
+        log.info("Discord webhook not configured — skipping buy list name report.")
+        return
+
+    max_lines = 20
+    lines: list[str] = []
+    if unresolved:
+        lines.append(f"**Not found on Scryfall ({len(unresolved)})** — fix these rows by hand:")
+        lines += [f"• {c['card_name']}" for c in unresolved[:max_lines]]
+        if len(unresolved) > max_lines:
+            lines.append(f"…and {len(unresolved) - max_lines} more")
+    if corrected:
+        if lines:
+            lines.append("")
+        lines.append(f"**Corrected ({len(corrected)}):**")
+        lines += [f"• {c['card_name']} → {c['new_name']}" for c in corrected[:max_lines]]
+        if len(corrected) > max_lines:
+            lines.append(f"…and {len(corrected) - max_lines} more")
+    payload = {
+        "embeds": [{
+            "title": "Buy list name check",
+            "description": "\n".join(lines)[:4000],
+            "color": 0xE74C3C if unresolved else 0x3498DB,
+        }],
+    }
+
+    if dry_run:
+        print("[dry-run] Discord payload:")
+        print(json.dumps(payload, indent=2))
+        return
+
+    try:
+        resp = requests.post(webhook_url, json=payload, timeout=10)
+        resp.raise_for_status()
+        log.info("Discord buy list name report sent.")
+    except requests.RequestException as e:
+        log.warning("Discord buy list name report failed: %s", e)

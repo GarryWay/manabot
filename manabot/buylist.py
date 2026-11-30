@@ -333,6 +333,15 @@ def coalesce_buylist(path: Path) -> list[dict[str, str]]:
     return merges
 
 
+def _name_ok(card_name: str, canonical: str) -> bool:
+    """A buy list name is fine as Scryfall spells it, in full or front face only."""
+    return card_name in (canonical, canonical.split(" // ")[0])
+
+
+def _corrected_name(card_name: str, canonical: str) -> str:
+    return canonical if "//" in card_name else canonical.split(" // ")[0]
+
+
 def validate_and_fix_names(path: Path, scryfall_client: "ScryfallClient") -> list[dict[str, str]]:
     """Check every buy list row's card_name against Scryfall and correct it in place
     when it doesn't match Scryfall's own spelling (e.g. a typo like "Hinnata the Dawn
@@ -349,6 +358,11 @@ def validate_and_fix_names(path: Path, scryfall_client: "ScryfallClient") -> lis
         back — scryfall_id is deliberately left blank, so the row keeps falling
         through to name-based matching (now against the corrected name) rather than
         silently pinning a printing the user never chose.
+
+    A two-faced card ("Front // Back") may be listed by its front face alone; that and
+    the full name are both accepted. A misspelled name is corrected to the front face,
+    or to the full name when the row spells out both faces (a split card's front half
+    can be another card's name, e.g. "Bind" vs "Bind // Liberate").
 
     A name with no exact or fuzzy Scryfall match at all is left untouched and reported
     as 'unresolved' rather than 'corrected' — it may be for an un-cataloged card
@@ -396,7 +410,8 @@ def validate_and_fix_names(path: Path, scryfall_client: "ScryfallClient") -> lis
             })
             continue
 
-        if canonical != card_name:
+        if not _name_ok(card_name, canonical):
+            canonical = _corrected_name(card_name, canonical)
             changes.append({
                 "card_name": card_name, "new_name": canonical,
                 "scryfall_id": scryfall_id, "action": "corrected",

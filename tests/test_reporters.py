@@ -185,3 +185,20 @@ def test_discord_shows_top_5_only(capsys):
     json_str = captured.out.split("[dry-run] Discord payload:\n", 1)[1]
     payload = json.loads(json_str)
     assert len(payload["embeds"][0]["fields"]) == 5
+
+
+def test_buylist_name_report_lists_unresolved_then_corrected(capsys):
+    changes = [
+        {"card_name": "Dain Ironfoot", "new_name": "Dáin Ironfoot", "scryfall_id": "", "action": "corrected"},
+        {"card_name": "zzz", "new_name": "", "scryfall_id": "", "action": "unresolved"},
+    ]
+    discord.send_buylist_name_report(changes, "https://example.invalid/webhook", dry_run=True)
+    out = capsys.readouterr().out
+    assert "Not found on Scryfall (1)" in out and "zzz" in out
+    assert "Corrected (1)" in out and "Dain Ironfoot" in out
+    assert out.index("Not found") < out.index("Corrected")
+
+
+def test_buylist_name_report_silent_when_nothing_changed(capsys):
+    discord.send_buylist_name_report([], "https://example.invalid/webhook", dry_run=True)
+    assert capsys.readouterr().out == ""
