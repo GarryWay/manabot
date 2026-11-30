@@ -67,9 +67,9 @@ All pipeline stages communicate through four dataclasses:
 4. Filter by `foil`/`nonfoil`/`any`
 5. In-universe filter via Scryfall metadata — degrades to `WARN_SCRYFALL_NEEDED` if `ScryfallClient` is not implemented
 
-**`manabot/analyzer.py`** — Queries `db.get_price_history()` for each matched card and classifies trend as UP/DOWN/FLAT/NEW based on configurable `trend_threshold_pct`. Always runs after `match()` because it needs the DB populated by prior runs.
+**`manabot/analyzer.py`** — Classifies each matched card's trend as UP/DOWN/FLAT/NEW (configurable `trend_threshold_pct`) from the nightly price history archive (`forecast.history.get_daily_low_history()`: daily lowest ManaPool ask across finishes, from `price_history.db`). Printings under `history_min_price_usd` aren't archived, so they show NEW. Only `run` uses trends (reports); `optimize` skips the analyzer.
 
-**`manabot/db.py`** — Thin `sqlite3` wrapper (no ORM). Schema: `price_snapshots` (indexed on `scryfall_id, fetched_at`) and `fetch_runs` (audit log / future scheduling heartbeat). Every `run` always writes snapshots even when no good buys are found — this is intentional to build trend history.
+**`manabot/db.py`** — Thin `sqlite3` wrapper (no ORM). Schema: `fetch_runs` (audit log), `price_updates`, `sales_history`, and the legacy `price_snapshots` table. On-demand commands (`run`, `optimize`, `arbitrage`, and their Discord equivalents) no longer write snapshots (removed 2026-11-30): inserting all ~470k ManaPool listings per run took ~40 minutes on a large manabot.db, and price history now comes from the nightly archive. Nothing writes `price_snapshots` any more; `insert_listings()` remains only for tests/legacy data.
 
 **`manabot/reporter/`** — Four independent reporters all accept `list[MatchResult]`:
 - `terminal.py` — Rich table; pass `Console(file=StringIO(), width=200)` in tests to capture output

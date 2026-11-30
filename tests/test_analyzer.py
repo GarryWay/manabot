@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from manabot.analyzer import analyze, summarize
-from manabot.db import init_db, insert_listings
+from manabot.forecast.history import find_archived_scryfall_id, get_daily_low_history, init_history_db
 from manabot.models import (
     BuyListItem,
     Condition,
@@ -53,9 +53,27 @@ def make_result(best_price: float, scryfall_id: str = BOLT_ID) -> MatchResult:
 
 @pytest.fixture
 def conn():
-    c = init_db(Path(":memory:"))
+    """The nightly price history archive -- the analyzer's trend source."""
+    c = init_history_db(Path(":memory:"))
     yield c
     c.close()
+
+
+def archive_low(conn, low_usd: float, days_ago: int, scryfall_id: str = BOLT_ID,
+                foil_usd: float | None = None, name: str = "Lightning Bolt",
+                released_at: str = "1993-08-05") -> None:
+    """Seed one manapool_daily row (lowest ask) as the nightly ingest would."""
+    conn.execute(
+        "INSERT OR IGNORE INTO printings (scryfall_id, name, released_at) VALUES (?, ?, ?)",
+        (scryfall_id, name, released_at),
+    )
+    pid = conn.execute("SELECT id FROM printings WHERE scryfall_id = ?", (scryfall_id,)).fetchone()[0]
+    as_of = (NOW - timedelta(days=days_ago)).date().isoformat()
+    conn.execute(
+        "INSERT INTO manapool_daily (printing_id, as_of, low_cents, low_foil_cents) VALUES (?, ?, ?, ?)",
+        (pid, as_of, round(low_usd * 100), round(foil_usd * 100) if foil_usd is not None else None),
+    )
+    conn.commit()
 
 
 def test_trend_new_when_no_history(conn):
@@ -65,37 +83,32 @@ def test_trend_new_when_no_history(conn):
 
 
 def test_trend_down_when_price_dropped(conn):
-    insert_listings(conn, [make_listing(2.00, days_ago=6)])
-    conn.commit()
+    archive_low(conn, 2.00, days_ago=6)
     results = analyze([make_result(1.50)], conn)
     assert results[0].trend.direction == TrendDirection.DOWN
 
 
 def test_trend_up_when_price_rose(conn):
-    insert_listings(conn, [make_listing(1.00, days_ago=6)])
-    conn.commit()
+    archive_low(conn, 1.00, days_ago=6)
     results = analyze([make_result(1.50)], conn)
     assert results[0].trend.direction == TrendDirection.UP
 
 
 def test_trend_flat_within_threshold(conn):
-    insert_listings(conn, [make_listing(1.50, days_ago=6)])
-    conn.commit()
+    archive_low(conn, 1.50, days_ago=6)
     results = analyze([make_result(1.52)], conn, trend_threshold_pct=5.0)
     assert results[0].trend.direction == TrendDirection.FLAT
 
 
 def test_trend_boundary_exactly_at_threshold(conn):
     # 4.9% change — should be FLAT (below threshold)
-    insert_listings(conn, [make_listing(1.00, days_ago=6)])
-    conn.commit()
+    archive_low(conn, 1.00, days_ago=6)
     results = analyze([make_result(1.049)], conn, trend_threshold_pct=5.0)
     assert results[0].trend.direction == TrendDirection.FLAT
 
 
 def test_trend_just_over_threshold(conn):
-    insert_listings(conn, [make_listing(1.00, days_ago=6)])
-    conn.commit()
+    archive_low(conn, 1.00, days_ago=6)
     results = analyze([make_result(1.051)], conn, trend_threshold_pct=5.0)
     assert results[0].trend.direction == TrendDirection.UP
 
@@ -126,3 +139,19 @@ def test_summarize():
     assert summary["total_checked"] == 3
     assert summary["good_buy_count"] == 1
     assert summary["unresolved_count"] == 1
+
+
+def test_daily_low_history_takes_lowest_finish_and_respects_window(conn):
+    archive_low(conn, 2.00, days_ago=3, foil_usd=1.50)   # foil cheaper that day
+    archive_low(conn, 1.80, days_ago=1)
+    archive_low(conn, 9.99, days_ago=40)                   # outside a 7-day window
+    history = get_daily_low_history(conn, BOLT_ID, days=7)
+    assert [price for _, price in history] == [1.50, 1.80]
+
+
+def test_find_archived_scryfall_id_prefers_newest_printing_with_prices(conn):
+    archive_low(conn, 1.00, days_ago=1, scryfall_id="old-bolt", released_at="1993-08-05")
+    archive_low(conn, 1.00, days_ago=1, scryfall_id="new-bolt", released_at="2024-01-01")
+    conn.execute("INSERT INTO printings (scryfall_id, name, released_at) VALUES ('unarchived', 'Lightning Bolt', '2026-01-01')")
+    assert find_archived_scryfall_id(conn, "lightning bolt") == "new-bolt"
+    assert find_archived_scryfall_id(conn, "Nonexistent") is None

@@ -272,7 +272,8 @@ async def _reply(interaction: discord.Interaction, started_at: datetime, **kwarg
 
 def _run_pipeline(config: Config) -> dict:
     from manabot.buylist import load_buylist
-    from manabot.db import open_db, insert_listings, record_fetch_run
+    from manabot.db import open_db, record_fetch_run
+    from manabot.forecast.history import open_history_db
     from manabot.api.manapool import ManaPoolClient
     from manabot.api.scryfall import ScryfallClient
     from manabot.matcher import match
@@ -285,13 +286,13 @@ def _run_pipeline(config: Config) -> dict:
     started_at = datetime.now(timezone.utc)
     listings = client.get_singles_prices()
 
+    results = match(
+        buy_list, listings, scryfall_client=scryfall_client,
+        token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+    )
+    with open_history_db(config.history_db_path) as history_conn:
+        results = analyze(results, history_conn, config.trend_window_days, config.trend_threshold_pct)
     with open_db(config.db_path) as conn:
-        insert_listings(conn, listings)
-        results = match(
-            buy_list, listings, scryfall_client=scryfall_client,
-            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
-        )
-        results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
         summary = summarize(results)
         completed_at = datetime.now(timezone.utc)
         record_fetch_run(conn, started_at, completed_at, len(listings), summary["good_buy_count"])
@@ -324,12 +325,10 @@ def _optimize_pipeline(
     force_condition: str = "MP",
 ) -> dict:
     from manabot.buylist import load_buylist
-    from manabot.db import open_db, insert_listings
     from manabot.api.manapool import ManaPoolClient
     from manabot.api.scryfall import ScryfallClient
     from manabot.api.scryfall_bulk import ScryfallBulk
     from manabot.matcher import match
-    from manabot.analyzer import analyze
     from manabot.models import MatchStatus
     import manabot.optimizer as opt
 
@@ -360,13 +359,10 @@ def _optimize_pipeline(
     client = ManaPoolClient(email=config.manapool_email, token=config.manapool_token, use_bulk_export=config.use_bulk_export)
     listings = client.get_singles_prices()
 
-    with open_db(config.db_path) as conn:
-        insert_listings(conn, listings)
-        results = match(
-            buy_list, listings, scryfall_client=scryfall_client,
-            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
-        )
-        results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
+    results = match(
+        buy_list, listings, scryfall_client=scryfall_client,
+        token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+    )
 
     matched_count = sum(1 for r in results if r.status == MatchStatus.MATCHED)
     eligible = opt.build_request_items(results, over_budget_pct, scryfall=scryfall_bulk if scryfall_bulk.available else None)
@@ -432,7 +428,6 @@ def _arbitrage_pipeline(
     target_cart_usd: float | None = None,
     max_iterations: int | None = None,
 ) -> dict:
-    from manabot.db import open_db, insert_listings
     from manabot.api.manapool import ManaPoolClient
     from manabot.api.scryfall import ScryfallClient
     from manabot.api.scryfall_bulk import ScryfallBulk
@@ -443,9 +438,6 @@ def _arbitrage_pipeline(
     scryfall_client = ScryfallClient()
     client = ManaPoolClient(email=config.manapool_email, token=config.manapool_token, use_bulk_export=config.use_bulk_export)
     listings = client.get_singles_prices()
-
-    with open_db(config.db_path) as conn:
-        insert_listings(conn, listings)
 
     candidates = arb.find_candidates(
         listings, scryfall=scryfall if scryfall.available else None,

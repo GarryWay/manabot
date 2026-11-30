@@ -4,7 +4,7 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 
-from manabot.db import get_price_history
+from manabot.forecast.history import get_daily_low_history
 from manabot.models import MatchResult, MatchStatus, TrendData, TrendDirection
 
 log = logging.getLogger(__name__)
@@ -16,7 +16,11 @@ def analyze(
     trend_window_days: int = 7,
     trend_threshold_pct: float = 5.0,
 ) -> list[MatchResult]:
-    """Enrich each MatchResult with trend data from price history."""
+    """Enrich each MatchResult with trend data from price history.
+
+    conn is the nightly price history archive (forecast.history, config.history_db_path),
+    not manabot.db: on-demand runs no longer snapshot every ManaPool listing.
+    """
     for result in results:
         if result.status == MatchStatus.UNRESOLVED or not result.listings:
             continue
@@ -41,7 +45,7 @@ def _compute_trend(
     window_days: int,
     threshold_pct: float,
 ) -> TrendData:
-    history = get_price_history(conn, scryfall_id, days=window_days)
+    history = get_daily_low_history(conn, scryfall_id, days=window_days)
 
     if not history:
         return TrendData(

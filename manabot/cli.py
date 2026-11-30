@@ -51,7 +51,8 @@ def run(
     _configure_logging(verbose)
     from manabot.config import load_config
     from manabot.buylist import load_buylist
-    from manabot.db import open_db, insert_listings, record_fetch_run
+    from manabot.db import open_db, record_fetch_run
+    from manabot.forecast.history import open_history_db
     from manabot.api.manapool import ManaPoolClient
     from manabot.api.scryfall import ScryfallClient
     from manabot.matcher import match
@@ -96,15 +97,16 @@ def run(
 
     log.info("Fetched %d listings from ManaPool", len(listings))
 
-    with open_db(config.db_path) as conn:
-        insert_listings(conn, listings)
-        log.debug("Inserted %d snapshots into DB", len(listings))
+    # Price history comes from the nightly archive; on-demand runs don't snapshot
+    # all ~470k listings (that insert took ~40 minutes on a large manabot.db).
+    results = match(
+        buy_list, listings, scryfall_client=scryfall_client,
+        token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+    )
+    with open_history_db(config.history_db_path) as history_conn:
+        results = analyze(results, history_conn, config.trend_window_days, config.trend_threshold_pct)
 
-        results = match(
-            buy_list, listings, scryfall_client=scryfall_client,
-            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
-        )
-        results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
+    with open_db(config.db_path) as conn:
 
         summary = summarize(results)
         completed_at = datetime.now(timezone.utc)
@@ -134,10 +136,12 @@ def run(
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
 @click.pass_context
 def history(ctx: click.Context, card: str, days: int, config_path: Path | None) -> None:
-    """Show price history for a card."""
+    """Show daily lowest ManaPool ask for a card, from the nightly history archive."""
     import re
     from manabot.config import load_config
-    from manabot.db import init_db, get_price_history
+    from manabot.forecast.history import (
+        find_archived_scryfall_id, get_daily_low_history, open_history_db,
+    )
 
     try:
         config = load_config(config_path)
@@ -145,32 +149,24 @@ def history(ctx: click.Context, card: str, days: int, config_path: Path | None) 
         click.echo(f"Config error: {e}", err=True)
         sys.exit(1)
 
-    conn = init_db(config.db_path)
-    try:
-        # Try as Scryfall ID (UUID format) or fall back to name lookup in DB
-        is_uuid = bool(re.match(r"^[0-9a-f-]{36}$", card, re.I))
-        if is_uuid:
+    with open_history_db(config.history_db_path) as conn:
+        # Scryfall ID (one exact printing), or a name (its newest archived printing)
+        if re.match(r"^[0-9a-f-]{36}$", card, re.I):
             scryfall_id = card
         else:
-            row = conn.execute(
-                "SELECT scryfall_id FROM price_snapshots WHERE LOWER(card_name) = LOWER(?) LIMIT 1",
-                (card,),
-            ).fetchone()
-            if not row:
-                click.echo(f"No history found for {card!r}.", err=True)
+            scryfall_id = find_archived_scryfall_id(conn, card)
+            if not scryfall_id:
+                click.echo(f"No archived history found for {card!r}.", err=True)
                 sys.exit(1)
-            scryfall_id = row["scryfall_id"]
 
-        history_data = get_price_history(conn, scryfall_id, days=days)
-        if not history_data:
-            click.echo(f"No price history found for {card!r} in the last {days} days.")
-            return
+        history_data = get_daily_low_history(conn, scryfall_id, days=days)
+    if not history_data:
+        click.echo(f"No price history found for {card!r} in the last {days} days.")
+        return
 
-        click.echo(f"Price history for {card!r} (last {days} days):")
-        for date, price in history_data:
-            click.echo(f"  {date.strftime('%Y-%m-%d')}  ${price:.2f}")
-    finally:
-        conn.close()
+    click.echo(f"Price history for {card!r} ({scryfall_id}, last {days} days):")
+    for date, price in history_data:
+        click.echo(f"  {date.strftime('%Y-%m-%d')}  ${price:.2f}")
 
 
 @cli.command("validate-buylist")
@@ -336,12 +332,10 @@ def optimize(
     import json as _json
     from manabot.config import load_config
     from manabot.buylist import load_buylist
-    from manabot.db import open_db, insert_listings
     from manabot.api.manapool import ManaPoolClient
     from manabot.api.scryfall import ScryfallClient
     from manabot.api.scryfall_bulk import ScryfallBulk
     from manabot.matcher import match
-    from manabot.analyzer import analyze
     from manabot.models import MatchStatus
     import manabot.optimizer as opt
 
@@ -403,13 +397,12 @@ def optimize(
 
     log.info("Fetched %d listings from ManaPool", len(listings))
 
-    with open_db(config.db_path) as conn:
-        insert_listings(conn, listings)
-        results = match(
-            buy_list, listings, scryfall_client=scryfall_client,
-            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
-        )
-        results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
+    # No snapshot insert or trend analysis: the optimizer never reads either, and the
+    # nightly job archives price history.
+    results = match(
+        buy_list, listings, scryfall_client=scryfall_client,
+        token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+    )
 
     matched_count = sum(1 for r in results if r.status == MatchStatus.MATCHED)
     click.echo(f"Matched {matched_count}/{len(buy_list)} buy list items.")
@@ -631,7 +624,6 @@ def arbitrage(
     import json as _json
     _configure_logging(verbose)
     from manabot.config import load_config
-    from manabot.db import open_db, insert_listings
     from manabot.api.manapool import ManaPoolClient
     from manabot.api.scryfall_bulk import ScryfallBulk
     from manabot.models import MatchStatus
@@ -664,9 +656,6 @@ def arbitrage(
         sys.exit(1)
 
     log.info("Fetched %d listings from ManaPool", len(listings))
-
-    with open_db(config.db_path) as conn:
-        insert_listings(conn, listings)
 
     scryfall = ScryfallBulk()
     if not scryfall.available:

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS printings (
 );
 CREATE INDEX IF NOT EXISTS idx_printings_oracle ON printings (oracle_id);
 CREATE INDEX IF NOT EXISTS idx_printings_set ON printings (set_code);
+CREATE INDEX IF NOT EXISTS idx_printings_name ON printings (name COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS scryfall_daily (
     printing_id       INTEGER NOT NULL,
@@ -402,6 +403,48 @@ def ingest_manapool_catalog_file(conn: sqlite3.Connection, path: Path, min_price
         return None
     with gzip.open(path, "rb") as f:
         return ingest_manapool_records(conn, ijson.items(f, "data.item"), as_of, min_price_usd, force=True)
+
+
+def get_daily_low_history(
+    conn: sqlite3.Connection, scryfall_id: str, days: int = 7,
+) -> list[tuple[datetime, float]]:
+    """Return (day, lowest ManaPool ask in USD) for the past ``days`` days, oldest first.
+
+    The lowest ask across every finish, the same signal the analyzer used to derive
+    from manabot.db's price_snapshots before on-demand runs stopped writing those
+    (2026-11-30). Only archived printings have rows: anything below
+    history_min_price_usd in every finish is skipped by the nightly ingest.
+    """
+    rows = conn.execute(
+        """
+        SELECT d.as_of, d.low_cents, d.low_foil_cents, d.low_etched_cents
+        FROM manapool_daily d JOIN printings p ON p.id = d.printing_id
+        WHERE p.scryfall_id = ? AND d.as_of >= DATE('now', ?)
+        ORDER BY d.as_of
+        """,
+        (scryfall_id, f"-{days} days"),
+    ).fetchall()
+    history: list[tuple[datetime, float]] = []
+    for as_of, *lows in rows:
+        asks = [c for c in lows if c]
+        if asks:
+            history.append((datetime.fromisoformat(as_of), min(asks) / 100.0))
+    return history
+
+
+def find_archived_scryfall_id(conn: sqlite3.Connection, name: str) -> Optional[str]:
+    """Return a scryfall_id for ``name`` (case-insensitive) that has archived
+    ManaPool prices, preferring the most recently released printing."""
+    row = conn.execute(
+        """
+        SELECT p.scryfall_id FROM printings p
+        WHERE p.name = ? COLLATE NOCASE
+          AND EXISTS (SELECT 1 FROM manapool_daily d WHERE d.printing_id = p.id)
+        ORDER BY p.released_at DESC LIMIT 1
+        """,
+        (name,),
+    ).fetchone()
+    return row[0] if row else None
 
 
 def history_summary(conn: sqlite3.Connection) -> list[dict]:
