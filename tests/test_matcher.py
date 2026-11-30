@@ -92,7 +92,7 @@ def test_unresolved_when_name_mismatch():
 
 def test_dfc_front_face_matches_full_name():
     """Buylist entry with front-face only matches DFC listing with full double-slash name."""
-    listing = make_listing(name="The Mightstone and Weakstone // The Weakstone", scryfall_id=None)
+    listing = make_listing(name="The Mightstone and Weakstone // The Weakstone", scryfall_id="mightstone-id")
     item = make_item(card_name="The Mightstone and Weakstone", scryfall_id=None)
     results = match([item], [listing])
     assert results[0].status == MatchStatus.MATCHED
@@ -100,11 +100,25 @@ def test_dfc_front_face_matches_full_name():
 
 def test_dfc_full_name_also_matches():
     """Buylist entry with full DFC name still matches."""
-    listing = make_listing(name="Bala Ged Recovery // Bala Ged Sanctuary", scryfall_id=None)
+    listing = make_listing(name="Bala Ged Recovery // Bala Ged Sanctuary", scryfall_id="bala-ged-id")
     item = make_item(card_name="Bala Ged Recovery // Bala Ged Sanctuary", scryfall_id=None)
     results = match([item], [listing])
     assert results[0].status == MatchStatus.MATCHED
 
+
+
+def test_double_sided_token_without_scryfall_id_does_not_match_real_card():
+    """Regression (2026-11-30): ManaPool lists double-sided tokens with no scryfall_id.
+    Via the front-face alias, 'Fanatic of Rhonas // Elemental' [TMH3] matched a buy
+    list row for the creature, sending an empty id to the optimizer lookup."""
+    token = make_listing(name="Fanatic of Rhonas // Elemental", scryfall_id="")
+    item = make_item(card_name="Fanatic of Rhonas", scryfall_id=None)
+    assert match([item], [token])[0].status == MatchStatus.UNRESOLVED
+
+    real = make_listing(name="Fanatic of Rhonas", scryfall_id="fanatic-id")
+    result = match([item], [token, real])[0]
+    assert result.status == MatchStatus.MATCHED
+    assert [l.scryfall_id for l in result.listings] == ["fanatic-id"]
 
 # --- Condition filter ---
 

@@ -34,8 +34,13 @@ def match(
     by_name: dict[str, list[PriceListing]] = {}
 
     for listing in listings:
-        if listing.scryfall_id:
-            by_scryfall_id.setdefault(listing.scryfall_id, []).append(listing)
+        # Double-sided tokens come back with no scryfall_id. Skip them: the optimizer
+        # can't identify them (no card_id lookup possible), and through the front-face
+        # alias below they'd shadow real cards — "Fanatic of Rhonas // Elemental" [TMH3]
+        # matched a buy list row for the creature Fanatic of Rhonas (2026-11-30).
+        if not listing.scryfall_id:
+            continue
+        by_scryfall_id.setdefault(listing.scryfall_id, []).append(listing)
         normalized = _normalize_name(listing.card_name)
         by_name.setdefault(normalized, []).append(listing)
         # Also index DFC listings under the front-face name so buylist entries
