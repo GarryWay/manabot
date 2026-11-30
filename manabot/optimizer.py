@@ -230,6 +230,7 @@ def build_request_items(
             finish_ids=_FINISH_IDS[item.foil],
             seller_id=best_listing.seller_id,
             scryfall_id=best_listing.scryfall_id,
+            is_token=best_listing.is_token,
             seller_listings=seller_listings,
         ))
 
@@ -399,7 +400,9 @@ def _build_optimizer_payload(items: list[CartRequestItem]) -> list[dict]:
         entry: dict = {
             "type": "mtg_single",
             "name": item.buy_list_item.card_name,
-            "is_token": False,
+            # ManaPool indexes tokens with is_token=true; a mismatch 409s. Only rows
+            # pinned to a token's scryfall_id ever get one (see matcher.match).
+            "is_token": item.is_token,
             "include_non_sanctioned_legal": False,  # excludes WC04, CE, etc.
             "language_ids": ["EN"],
             "condition_ids": item.condition_ids,

@@ -163,6 +163,35 @@ def download_default_cards(path: Path = DEFAULT_CARDS_PATH, force: bool = False)
     return True
 
 
+_TOKEN_PRINTING_LAYOUTS = {"token", "double_faced_token", "emblem"}
+
+
+def load_token_scryfall_ids(path: Path = DEFAULT_CARDS_PATH) -> Optional[set[str]]:
+    """Return the scryfall_id of every token printing in the default_cards bulk file.
+
+    A printing is a token when its layout is token / double_faced_token / emblem or
+    its set_type is "token". This is per printing, unlike ScryfallBulk.is_token()
+    (by name): tokens turn up outside token sets (e.g. PLST "Inkling" TSTX-4, FJ22
+    "Treasure"), and a "T" set-code prefix also matches real sets like TDM or TSR.
+    Returns None when the file is missing (it's downloaded by the nightly history
+    archive); callers then fall back to not filtering tokens.
+    """
+    if not path.exists():
+        log.warning("Scryfall default_cards not found at %s — token filtering unavailable", path)
+        return None
+    ids: set[str] = set()
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            # Cheap pre-filter: only parse lines that could be a token printing.
+            if "token" not in line and "emblem" not in line:
+                continue
+            card = json.loads(line.strip().rstrip(","))
+            if card.get("layout") in _TOKEN_PRINTING_LAYOUTS or card.get("set_type") == "token":
+                ids.add(card["id"])
+    log.info("Loaded %d token printing id(s) from %s", len(ids), path)
+    return ids
+
+
 def iter_bulk_jsonl(path: Path) -> Iterator[dict]:
     """Yield card objects one at a time from a gzipped JSONL bulk file."""
     with gzip.open(path, "rt", encoding="utf-8") as f:

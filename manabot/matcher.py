@@ -1,7 +1,8 @@
 """
 Match fetched price listings against buy list items through a multi-stage filter pipeline:
-  1. ID match (scryfall_id)
-  2. Name + set filter
+  1. ID match (scryfall_id), or name match — name matching never returns token
+     printings; only a row pinned to a token's scryfall_id can match one
+  2. Set filter
   3. Condition filter
   4. Foil/finish filter
   5. In-universe filter (requires Scryfall; degrades gracefully)
@@ -28,8 +29,16 @@ def match(
     buy_list: list[BuyListItem],
     listings: list[PriceListing],
     scryfall_client=None,
+    token_ids: Optional[set[str]] = None,
 ) -> list[MatchResult]:
-    """Match all buy list items against the provided listings."""
+    """Match all buy list items against the provided listings.
+
+    token_ids: scryfall_ids of token printings (scryfall_bulk.load_token_scryfall_ids).
+    Those listings are indexed by id only, so a buy list row gets a token only by
+    pinning its exact scryfall_id; name matching sees real cards only. Matched token
+    listings are tagged is_token=True (the optimizer must send is_token for them).
+    """
+    token_ids = token_ids or set()
     by_scryfall_id: dict[str, list[PriceListing]] = {}
     by_name: dict[str, list[PriceListing]] = {}
 
@@ -41,6 +50,9 @@ def match(
         if not listing.scryfall_id:
             continue
         by_scryfall_id.setdefault(listing.scryfall_id, []).append(listing)
+        if listing.scryfall_id in token_ids:
+            listing.is_token = True
+            continue
         normalized = _normalize_name(listing.card_name)
         by_name.setdefault(normalized, []).append(listing)
         # Also index DFC listings under the front-face name so buylist entries

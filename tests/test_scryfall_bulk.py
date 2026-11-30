@@ -386,3 +386,22 @@ def test_download_default_cards_keeps_gzipped_jsonl():
         # Second call: index says the same updated_at, so no re-download.
         assert download_default_cards(path) is False
     assert len(resp_lib.calls) == 3
+
+
+def test_load_token_scryfall_ids(tmp_path):
+    import gzip
+    from manabot.api.scryfall_bulk import load_token_scryfall_ids
+    cards = [
+        {"id": "tok-1", "name": "Inkling", "layout": "token", "set_type": "token"},
+        {"id": "tok-2", "name": "Inkling", "layout": "token", "set_type": "masters"},  # PLST-style
+        {"id": "dft-1", "name": "Fractal // Inkling", "layout": "double_faced_token", "set_type": "token"},
+        {"id": "emb-1", "name": "Tezzeret Emblem", "layout": "emblem", "set_type": "token"},
+        {"id": "real-1", "name": "Lightning Bolt", "layout": "normal", "set_type": "core"},
+        {"id": "real-2", "name": "Tokens of Folly", "layout": "normal", "set_type": "expansion"},
+    ]
+    path = tmp_path / "default_cards.jsonl.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        for c in cards:
+            f.write(json.dumps(c) + "\n")
+    assert load_token_scryfall_ids(path) == {"tok-1", "tok-2", "dft-1", "emb-1"}
+    assert load_token_scryfall_ids(tmp_path / "missing.jsonl.gz") is None

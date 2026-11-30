@@ -82,6 +82,7 @@ class PriceListing:
     fetched_at: datetime
     market_price_usd: Optional[float] = None  # price_market from ManaPool (None if not available)
     url: str = ""  # ManaPool card page URL
+    is_token: bool = False  # token printing; set by matcher.match() from Scryfall data
 
 
 @dataclass
@@ -127,6 +128,7 @@ class CartRequestItem:
                              # quantity, not just the one scryfall_id was resolved from.
     collector_number: str = ""  # set only for buy list rows pinned by scryfall_id: sent with set_code
                                  # instead of card_id, which pins the optimizer to that exact printing
+    is_token: bool = False  # a pinned token row: the optimizer request must say is_token
     seller_listings: dict[str, "PriceListing"] = field(default_factory=dict)
                                  # cheapest listing per seller priced below max_price (and any
                                  # margin_pct requirement) — the sellers this card can free-ride with

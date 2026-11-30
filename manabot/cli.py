@@ -8,6 +8,7 @@ from pathlib import Path
 import click
 
 from manabot import __version__
+from manabot.api.scryfall_bulk import load_token_scryfall_ids
 
 log = logging.getLogger(__name__)
 
@@ -99,7 +100,10 @@ def run(
         insert_listings(conn, listings)
         log.debug("Inserted %d snapshots into DB", len(listings))
 
-        results = match(buy_list, listings, scryfall_client=scryfall_client)
+        results = match(
+            buy_list, listings, scryfall_client=scryfall_client,
+            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+        )
         results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
 
         summary = summarize(results)
@@ -401,7 +405,10 @@ def optimize(
 
     with open_db(config.db_path) as conn:
         insert_listings(conn, listings)
-        results = match(buy_list, listings, scryfall_client=scryfall_client)
+        results = match(
+            buy_list, listings, scryfall_client=scryfall_client,
+            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+        )
         results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
 
     matched_count = sum(1 for r in results if r.status == MatchStatus.MATCHED)

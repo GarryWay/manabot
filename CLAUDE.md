@@ -61,7 +61,7 @@ All pipeline stages communicate through four dataclasses:
 **`manabot/api/manapool.py`** — `ManaPoolClient` authenticates with `Email` + `Access-Token` headers. All API response field mapping lives in `_parse_listing()` (JSON) and `_parse_listing_csv()` (bulk export). These are the only methods to update if ManaPool's response schema changes. The API is v0.27.0 and still in active development — verify field names against a live response before assuming they're correct.
 
 **`manabot/matcher.py`** — Five-stage filter pipeline applied to each `BuyListItem`:
-1. Match by `scryfall_id` (exact) or normalized card name (no fuzzy matching — ambiguous items become `UNRESOLVED`)
+1. Match by `scryfall_id` (exact) or normalized card name (no fuzzy matching — ambiguous items become `UNRESOLVED`). Name matching never returns tokens: callers pass `token_ids` (`scryfall_bulk.load_token_scryfall_ids()` — per-printing layout token/double_faced_token/emblem or set_type token, from the nightly `default_cards` file, ~3 s), and those listings are indexed by id only, so a row gets a token only by pinning its scryfall_id (the optimizer then sends `is_token: true`). Listings with no scryfall_id (double-sided tokens) are skipped entirely. If the default_cards file is missing, token filtering is off with a warning.
 2. Filter by `allowed_sets`
 3. Filter by `min_condition` (uses `Condition` comparison operators)
 4. Filter by `foil`/`nonfoil`/`any`

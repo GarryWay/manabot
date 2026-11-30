@@ -1845,3 +1845,20 @@ def test_phase3_tries_card_whose_cheapest_listing_is_from_another_seller(mp_clie
     assert names == {"Sol Ring", "Lightning Bolt"}
     bolt_item = next(x for x in cart.items if x.buy_list_item.card_name == "Lightning Bolt")
     assert bolt_item.seller_id == "cart"
+
+
+def test_build_optimizer_payload_sets_is_token_for_pinned_token():
+    """A row pinned to a token printing must send is_token=true — ManaPool indexes
+    tokens that way and 409s on a mismatch. Real cards keep is_token=false."""
+    token_listing = _listing(scryfall_id="token-id", name="Inkling", set_code="PLST")
+    token_listing.is_token = True
+    token_item = _item(name="Inkling")
+    token_item.scryfall_id = "token-id"
+    real_item = _item(name="Counterspell")
+    cart_items = build_request_items([
+        _matched(token_item, token_listing),
+        _matched(real_item, _listing(name="Counterspell", set_code="ICE")),
+    ])
+    payload = {p["name"]: p for p in _build_optimizer_payload(cart_items)}
+    assert payload["Inkling"]["is_token"] is True
+    assert payload["Counterspell"]["is_token"] is False

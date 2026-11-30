@@ -246,3 +246,39 @@ def test_name_normalization():
     listings = [make_listing(name="Lightning  Bolt")]  # extra space
     results = match([item], listings)
     assert results[0].status == MatchStatus.MATCHED
+
+
+# --- Tokens: never matched by name, only by a pinned scryfall_id ---
+
+TOKEN_ID = "6bd5937e-115c-411f-b3f0-ab3410726b98"  # PLST Inkling (TSTX-4), a token
+
+
+def test_token_listing_not_matched_by_name():
+    token = make_listing(scryfall_id=TOKEN_ID, name="Inkling", set_code="PLST")
+    item = make_item(card_name="Inkling", scryfall_id=None)
+    result = match([item], [token], token_ids={TOKEN_ID})[0]
+    assert result.status == MatchStatus.UNRESOLVED
+
+
+def test_real_card_still_matched_by_name_alongside_tokens():
+    token = make_listing(scryfall_id=TOKEN_ID, name="Lightning Bolt", set_code="TXXX")
+    real = make_listing()  # Lightning Bolt, BOLT_ID
+    item = make_item(scryfall_id=None)
+    result = match([item], [token, real], token_ids={TOKEN_ID})[0]
+    assert [l.scryfall_id for l in result.listings] == [BOLT_ID]
+    assert not result.listings[0].is_token
+
+
+def test_token_matched_when_row_pins_its_scryfall_id():
+    token = make_listing(scryfall_id=TOKEN_ID, name="Inkling", set_code="PLST")
+    item = make_item(card_name="Inkling", scryfall_id=TOKEN_ID)
+    result = match([item], [token], token_ids={TOKEN_ID})[0]
+    assert result.status == MatchStatus.MATCHED
+    assert result.listings[0].is_token
+
+
+def test_without_token_ids_name_matching_is_unchanged():
+    """No default_cards file (token_ids=None) falls back to the old behavior."""
+    token = make_listing(scryfall_id=TOKEN_ID, name="Inkling", set_code="PLST")
+    item = make_item(card_name="Inkling", scryfall_id=None)
+    assert match([item], [token])[0].status == MatchStatus.MATCHED

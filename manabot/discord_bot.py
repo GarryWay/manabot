@@ -40,6 +40,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
+from manabot.api.scryfall_bulk import load_token_scryfall_ids
 from manabot.config import Config
 from manabot.models import BuyListItem, Condition, Finish
 
@@ -286,7 +287,10 @@ def _run_pipeline(config: Config) -> dict:
 
     with open_db(config.db_path) as conn:
         insert_listings(conn, listings)
-        results = match(buy_list, listings, scryfall_client=scryfall_client)
+        results = match(
+            buy_list, listings, scryfall_client=scryfall_client,
+            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+        )
         results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
         summary = summarize(results)
         completed_at = datetime.now(timezone.utc)
@@ -358,7 +362,10 @@ def _optimize_pipeline(
 
     with open_db(config.db_path) as conn:
         insert_listings(conn, listings)
-        results = match(buy_list, listings, scryfall_client=scryfall_client)
+        results = match(
+            buy_list, listings, scryfall_client=scryfall_client,
+            token_ids=load_token_scryfall_ids(config.scryfall_default_cards_path),
+        )
         results = analyze(results, conn, config.trend_window_days, config.trend_threshold_pct)
 
     matched_count = sum(1 for r in results if r.status == MatchStatus.MATCHED)
