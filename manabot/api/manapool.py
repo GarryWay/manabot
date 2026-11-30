@@ -158,7 +158,7 @@ class ManaPoolClient:
             price_usd = float(raw.get("price", raw.get("price_usd", 0.0)))
 
         return PriceListing(
-            scryfall_id=str(raw.get("scryfall_id", raw.get("scryfallId", ""))),
+            scryfall_id=str(raw.get("scryfall_id") or raw.get("scryfallId") or ""),
             card_name=str(raw.get("name", raw.get("card_name", ""))),
             set_code=str(raw.get("set_code", raw.get("set", ""))).upper(),
             condition=condition,
@@ -196,7 +196,9 @@ class ManaPoolClient:
         market_foil = _market(raw.get("price_market_foil"))
 
         base = dict(
-            scryfall_id=str(raw.get("scryfall_id", "")),
+            # null for double-sided tokens; str(None) would send "None" to
+            # /products/singles, which 400s the optimizer with "Invalid UUID".
+            scryfall_id=str(raw.get("scryfall_id") or ""),
             card_name=str(raw.get("name", "")),
             set_code=str(raw.get("set_code", raw.get("set", ""))).upper(),
             quantity_available=int(raw.get("available_quantity", 0) or 0),
@@ -238,7 +240,7 @@ class ManaPoolClient:
         finish = _FINISH_MAP.get(finish_str, Finish.NONFOIL)
 
         return PriceListing(
-            scryfall_id=row.get("scryfall_id", row.get("scryfallId", "")),
+            scryfall_id=row.get("scryfall_id") or row.get("scryfallId") or "",
             card_name=row.get("name", row.get("card_name", "")),
             set_code=row.get("set", row.get("set_code", "")).upper(),
             condition=condition,
@@ -665,7 +667,7 @@ class ManaPoolClient:
                             sold_at = datetime.now(timezone.utc)
                         sales.append(CompletedSale(
                             order_id=summary["id"],
-                            scryfall_id=single["scryfall_id"],
+                            scryfall_id=single.get("scryfall_id") or "",  # null for DFT tokens
                             card_name=single["name"],
                             set_code=str(single.get("set", "")).upper(),
                             condition=_CONDITION_MAP.get(condition_id, Condition.NM),

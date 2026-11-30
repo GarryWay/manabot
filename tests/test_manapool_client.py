@@ -126,6 +126,18 @@ def test_expand_listings_produces_per_condition_rows(client):
     assert len(listings) == 4  # lp_plus_foil and foil were 0 → excluded
 
 
+@resp_mock.activate
+def test_expand_listings_null_scryfall_id_is_empty_not_none_string(client):
+    """Regression: double-sided tokens have scryfall_id null in /prices/singles.
+    str(None) produced "None", which reached /products/singles and 400'd the whole
+    optimizer run with "Invalid UUID" (2026-11-30)."""
+    row = {"name": "Inkling // Spirit", "set_code": "TSOS", "scryfall_id": None,
+           "available_quantity": 1, "price_cents_nm": 25}
+    resp_mock.add(resp_mock.GET, f"{BASE}/prices/singles", json={"data": [row]})
+    listings = client.get_singles_prices()
+    assert [l.scryfall_id for l in listings] == [""]
+
+
 def test_parse_listing_unknown_condition(client):
     from datetime import datetime, timezone
     raw = {
