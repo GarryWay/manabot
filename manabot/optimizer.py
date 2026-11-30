@@ -593,9 +593,12 @@ def _pick_additions(
     limit: int | None,
     extra_headroom: float = 0.0,
     exclude: frozenset[str] = frozenset(),
+    min_net: float = 0.0,
+    min_net_exempt: frozenset[str] = frozenset(),
 ) -> list[CartRequestItem]:
     """Best value-per-dollar pool items that should fit the cap's headroom together
-    (plus extra_headroom, e.g. what a swap frees up)."""
+    (plus extra_headroom, e.g. what a swap frees up). Items estimated to net less than
+    min_net are skipped unless named in min_net_exempt."""
     fee = _fee_rate(current)
     new_seller_cost = _shipping_per_seller(current) * _NEW_SELLER_SHARE
     in_cart = {x.buy_list_item.card_name for x in current.items}
@@ -608,7 +611,8 @@ def _pick_additions(
          if x.buy_list_item.card_name not in in_cart
          and x.buy_list_item.card_name not in rejected
          and x.buy_list_item.card_name not in exclude
-         and x.estimated_price > 0 and net(x) > 0),
+         and x.estimated_price > 0 and net(x) > 0
+         and (net(x) >= min_net or x.buy_list_item.card_name in min_net_exempt)),
         key=lambda x: net(x) / (x.estimated_price * x.buy_list_item.target_quantity),
         reverse=True,
     )
@@ -680,6 +684,9 @@ def _swap_plan(
 
 
 _INITIAL_SWAP_SIZE = 4
+# Stop after this many calls in a row without a better cart: by then the remaining ideas
+# are long shots, and each call costs minutes plus a share of the hourly quota.
+_MAX_STALE_CALLS = 6
 
 
 def _search(
@@ -704,7 +711,11 @@ def _search(
          dollar cards for pool cards that should earn more with the freed money, in
          one call; failed swaps shrink until single cards are locked in.
     Every accepted call improves net value (or, over the cap, cuts the total), and every
-    rejected one locks or rejects items or shrinks the batch, so the loop converges.
+    rejected one locks or rejects items or shrinks the batch, so the loop converges. Once
+    a batch add fails, only cards that can pay for a seller of their own are tried
+    (cheaper ones win only as free riders, and trying them one by one is a lottery over
+    the whole pool), and the search stops after _MAX_STALE_CALLS calls in a row without
+    an improvement.
     """
     current = baseline
     best = baseline
@@ -716,14 +727,28 @@ def _search(
     swap_size = _INITIAL_SWAP_SIZE
     swap_kept: set[int] = set()  # swapping these out alone didn't pay
     trim_aggressiveness = 1.0
+    add_min_net = 0.0            # raised to a seller's shipping once a batch add fails
+    last_gain_call = search.calls
 
     def adopt(result: CartResult) -> None:
-        nonlocal current, best
+        nonlocal current, best, last_gain_call
         current = result
+        last_gain_call = search.calls
         if _is_better(result, best, max_cart_usd):
             best = result
 
+    def rejected_trial(what: str, trial: CartResult | None) -> None:
+        if trial is None:
+            log.info("%s: call failed — rejected", what)
+        else:
+            log.info("%s: net $%+.2f vs $%+.2f, total $%.2f — rejected",
+                     what, trial.net_value_usd, current.net_value_usd, trial.total_usd)
+
+    stalled = False
     while search.can_call():
+        if search.calls - last_gain_call >= _MAX_STALE_CALLS:
+            stalled = True
+            break
         if not _within_cap(current, max_cart_usd):
             plan = _trim_plan(current, forced_names, max_cart_usd, trim_aggressiveness)
             if not plan or len(plan) >= len(current.items):
@@ -739,6 +764,7 @@ def _search(
                 adopt(trial)
                 trim_aggressiveness = 1.0
             else:
+                rejected_trial(f"Over cap: dropping {len(plan)} item(s)", trial)
                 trim_aggressiveness *= 2
             continue
 
@@ -768,13 +794,17 @@ def _search(
                             pool.append(x)
                     adopt(trial)
                     break
+                rejected_trial(f"Pruning {len(rung)} item(s)", trial)
             else:
                 # No rung paid off: these items stay.
                 for rung in rungs:
                     locked.update(id(x) for x in rung)
             continue
 
-        additions = _pick_additions(pool, current, max_cart_usd, rejected, add_limit)
+        additions = _pick_additions(
+            pool, current, max_cart_usd, rejected, add_limit,
+            min_net=add_min_net, min_net_exempt=frozenset(pruned_once),
+        )
         if not additions:
             # Nothing more fits. With calls left, trade the weakest cards for better ones.
             if max_cart_usd is None or swap_size < 1:
@@ -790,6 +820,7 @@ def _search(
                 rejected.update(x.buy_list_item.card_name for x in out)
                 adopt(trial)
             else:
+                rejected_trial(f"Swapping {len(out)} item(s) for {len(incoming)}", trial)
                 if trial is not None and trial.item_costs:
                     rejected.update(x.buy_list_item.card_name for x in incoming if _item_net(x, trial) < 0)
                 if len(out) == 1:
@@ -806,6 +837,7 @@ def _search(
             adopt(trial)
             continue
 
+        rejected_trial(f"Adding {len(additions)} item(s)", trial)
         # The batch didn't pay off as a whole. Cards that beat a whole seller's shipping
         # on their own get one retry without the rest; cards that lost money are out.
         keep: list[CartRequestItem] = []
@@ -824,13 +856,19 @@ def _search(
                 rejected.update(x.buy_list_item.card_name for x in additions if id(x) not in keep_ids)
                 adopt(retry)
                 continue
+            rejected_trial(f"Adding {len(keep)} of those item(s)", retry)
         if len(additions) == 1:
             rejected.add(additions[0].buy_list_item.card_name)
         add_limit = max(1, len(additions) // 2)
+        # From now on, only cards that can cover a new seller's shipping by themselves
+        # (or that were pruned from this cart and may ride free with a seller still in it).
+        add_min_net = max(add_min_net, _shipping_per_seller(current))
 
     log.info(
         "Optimizer search done: %d call(s)%s; best net $%+.2f, total $%.2f",
-        search.calls, " (ManaPool quota used up)" if search.quota_exhausted else "",
+        search.calls,
+        " (ManaPool quota used up)" if search.quota_exhausted
+        else f" (stopped after {_MAX_STALE_CALLS} calls without an improvement)" if stalled else "",
         best.net_value_usd, best.total_usd,
     )
     best.optimizer_calls = search.calls

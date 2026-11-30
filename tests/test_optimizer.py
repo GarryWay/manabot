@@ -11,6 +11,7 @@ import responses as resp_mock
 from manabot.api.manapool import ManaPool409Error, ManaPoolAPIError, ManaPoolClient
 from manabot.models import BuyListItem, CartRequestItem, CartResult, Condition, Finish, MatchResult, MatchStatus, PriceListing
 from manabot.optimizer import (
+    _MAX_STALE_CALLS,
     _attach_actual_costs,
     _build_optimizer_payload,
     _acceptable_conditions,
@@ -1447,6 +1448,38 @@ def test_search_addition_batch_respects_cap_headroom(mp_client):
     assert market.requests[1] == ["A", "D", "E"]
     assert cart.total_usd <= 8.25
     assert market.calls == 2
+
+
+@resp_mock.activate
+def test_search_no_single_card_lottery_after_failed_batch(mp_client):
+    """Live run 2026-11-30: a pool of cheap cards each worth less than a seller's shipping,
+    each from its own seller. The batch add fails, and none of them can pay for a new
+    seller alone, so the search stops instead of trying them one per call."""
+    cheap = {f"c{i}": (f"s{i + 2}", 0.15) for i in range(20)}
+    market = _Market({"A": ("s1", 1.00), **cheap})
+    cart = find_best_cart(
+        [], mp_client,
+        preselected=[_cart_item("A", est_price=1.00, margin=4.00)],
+        expansion_pool=[_cart_item(n, est_price=0.15, margin=0.85) for n in cheap],
+    )
+    assert _names(cart) == {"A"}
+    assert market.calls == 2  # baseline, one rejected batch of all 20
+
+
+@resp_mock.activate
+def test_search_stops_after_stale_calls(mp_client):
+    """Pool cards look good on estimates ($1 vs $4 max) but really cost $2.50 and each
+    brings its own $2.50 seller, so every add loses. The search gives up after
+    _MAX_STALE_CALLS calls in a row without an improvement."""
+    pool_cards = {f"p{i}": (f"s{i + 2}", 2.50) for i in range(20)}
+    market = _Market({"A": ("s1", 1.00), **pool_cards}, ship_per_seller=2.50)
+    cart = find_best_cart(
+        [], mp_client,
+        preselected=[_cart_item("A", est_price=1.00, margin=4.00)],
+        expansion_pool=[_cart_item(n, est_price=1.00, margin=3.00) for n in pool_cards],
+    )
+    assert _names(cart) == {"A"}
+    assert market.calls == 1 + _MAX_STALE_CALLS
 
 
 @resp_mock.activate
