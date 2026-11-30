@@ -119,6 +119,12 @@ def find_candidates(
     for listing in listings:
         if listing.condition not in _PURCHASE_CONDITIONS:
             continue
+        if not listing.scryfall_id:
+            # Double-sided tokens ("Tribble // Clue") come with no scryfall_id. The
+            # name-based is_token() check misses them, and the optimizer can't
+            # identify them anyway (no card_id lookup), so they'd only be dropped later.
+            skipped_tokens += 1
+            continue
         if listing.card_name in ineligible_cards:
             continue
 

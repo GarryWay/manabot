@@ -343,3 +343,14 @@ def test_no_scryfall_does_not_filter():
     candidates = find_candidates(_pair(), scryfall=None,
                                  min_discount_pct=10.0, min_quantity=1)
     assert len(candidates) == 1
+
+
+
+def test_listing_without_scryfall_id_excluded():
+    """Double-sided tokens ("Tribble // Clue") come with no scryfall_id; the
+    optimizer can't identify them, so they're never arbitrage candidates."""
+    candidates = find_candidates(
+        _pair(nm_price=2.00, lp_price=1.00, name="Tribble // Clue", scryfall_id=""),
+        min_discount_pct=10.0, min_quantity=5,
+    )
+    assert candidates == []

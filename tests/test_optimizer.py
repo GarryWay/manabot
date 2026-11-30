@@ -1862,3 +1862,48 @@ def test_build_optimizer_payload_sets_is_token_for_pinned_token():
     payload = {p["name"]: p for p in _build_optimizer_payload(cart_items)}
     assert payload["Inkling"]["is_token"] is True
     assert payload["Counterspell"]["is_token"] is False
+
+
+# --- run_optimizer: HTTP 429 rate limiting (2026-11-30) ---
+
+_OPT_CART = [{"type": "mtg_single", "name": "Lightning Bolt", "card_id": "c1",
+              "quantity_requested": 1, "condition_ids": ["NM"], "finish_ids": ["NF"]}]
+_RATE_LIMITED = {"status": 429, "message": "Rate limit exceeded"}
+
+
+@resp_mock.activate
+def test_run_optimizer_retries_429_then_succeeds(mp_client, monkeypatch):
+    waits = []
+    monkeypatch.setattr("manabot.api.manapool.time.sleep", waits.append)
+    url = f"{MANAPOOL_BASE}/buyer/optimizer"
+    resp_mock.add(resp_mock.POST, url, json=_RATE_LIMITED, status=429)
+    resp_mock.add(resp_mock.POST, url, json=_RATE_LIMITED, status=429)
+    resp_mock.add(resp_mock.POST, url, body=_optimizer_ndjson(subtotal_cents=600),
+                  content_type="application/x-ndjson")
+    result = mp_client.run_optimizer(_OPT_CART)
+    assert result["totals"]["subtotal_cents"] == 600
+    assert waits == [2.0, 4.0]  # exponential backoff
+    assert len(resp_mock.calls) == 3
+
+
+@resp_mock.activate
+def test_run_optimizer_honors_retry_after(mp_client, monkeypatch):
+    waits = []
+    monkeypatch.setattr("manabot.api.manapool.time.sleep", waits.append)
+    url = f"{MANAPOOL_BASE}/buyer/optimizer"
+    resp_mock.add(resp_mock.POST, url, json=_RATE_LIMITED, status=429, headers={"Retry-After": "7"})
+    resp_mock.add(resp_mock.POST, url, body=_optimizer_ndjson(subtotal_cents=600),
+                  content_type="application/x-ndjson")
+    mp_client.run_optimizer(_OPT_CART)
+    assert waits == [7.0]
+
+
+@resp_mock.activate
+def test_run_optimizer_gives_up_after_persistent_429(mp_client, monkeypatch):
+    monkeypatch.setattr("manabot.api.manapool.time.sleep", lambda s: None)
+    url = f"{MANAPOOL_BASE}/buyer/optimizer"
+    for _ in range(ManaPoolClient._OPTIMIZER_429_RETRIES + 1):
+        resp_mock.add(resp_mock.POST, url, json=_RATE_LIMITED, status=429)
+    with pytest.raises(ManaPoolAPIError, match="429"):
+        mp_client.run_optimizer(_OPT_CART)
+    assert len(resp_mock.calls) == ManaPoolClient._OPTIMIZER_429_RETRIES + 1

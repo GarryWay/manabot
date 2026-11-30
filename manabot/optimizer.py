@@ -477,6 +477,11 @@ def _run_single(
 # _bisect_batch_removal), at the cost of more concurrent requests to ManaPool per round.
 _DEFAULT_MAX_PARALLEL_TRIALS = 8
 
+# How many of those group trials run at the same time. Kept separate from the group
+# count: ManaPool rate-limits the optimizer, and 8 simultaneous calls drew a wall of
+# HTTP 429s (2026-11-30). The client also retries 429 with backoff.
+_MAX_CONCURRENT_TRIALS = 2
+
 
 def _try_batch(
     items_to_remove: list[CartRequestItem],
@@ -559,7 +564,7 @@ def _bisect_batch_removal(
         return current, current_result, []
 
     groups = _chunk(candidates, max_parallel)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(groups), _MAX_CONCURRENT_TRIALS)) as pool:
         futures = [pool.submit(_try_batch, g, current, client, run_kwargs) for g in groups]
         results = [f.result() for f in futures]
 

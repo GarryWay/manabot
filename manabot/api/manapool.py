@@ -12,6 +12,7 @@ import gzip
 import io
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -318,6 +319,39 @@ class ManaPoolClient:
                     result[sid] = entry
         return result
 
+    # ManaPool rate-limits /buyer/optimizer (HTTP 429 "Rate limit exceeded"; seen
+    # 2026-11-30 when Phase 2 fired 8 trials at once and every later call bounced).
+    # Back off and retry instead of treating a throttled trial as a rejected one.
+    _OPTIMIZER_429_RETRIES = 6
+    _OPTIMIZER_429_BASE_WAIT_S = 2.0
+    _OPTIMIZER_429_MAX_WAIT_S = 60.0
+
+    def _post_optimizer(self, url: str, payload: dict) -> requests.Response:
+        """POST to the optimizer, retrying HTTP 429 with exponential backoff (or the
+        server's Retry-After). Raises requests.HTTPError for any other error status,
+        or for a 429 that persists after the last retry."""
+        for attempt in range(self._OPTIMIZER_429_RETRIES + 1):
+            resp = self._session.post(
+                url, json=payload, stream=True, timeout=120,
+                headers={"Accept": "application/x-ndjson"},
+            )
+            if resp.status_code != 429 or attempt == self._OPTIMIZER_429_RETRIES:
+                resp.raise_for_status()
+                return resp
+            wait = self._OPTIMIZER_429_BASE_WAIT_S * (2 ** attempt)
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after:
+                try:
+                    wait = float(retry_after)
+                except ValueError:
+                    pass
+            wait = min(wait, self._OPTIMIZER_429_MAX_WAIT_S)
+            resp.close()
+            log.info("Optimizer rate-limited (429); retrying in %.0fs (attempt %d/%d)",
+                     wait, attempt + 1, self._OPTIMIZER_429_RETRIES)
+            time.sleep(wait)
+        raise AssertionError("unreachable")
+
     def run_optimizer(
         self,
         cart: list[dict],
@@ -350,11 +384,7 @@ class ManaPoolClient:
             payload["filters"] = {"productFilters": {"singleFilters": single_filters}}
 
         try:
-            resp = self._session.post(
-                url, json=payload, stream=True, timeout=120,
-                headers={"Accept": "application/x-ndjson"},
-            )
-            resp.raise_for_status()
+            resp = self._post_optimizer(url, payload)
         except requests.HTTPError as e:
             if e.response.status_code == 409:
                 try:
