@@ -285,8 +285,6 @@ def coalesce_buylist_cmd(ctx: click.Context, buylist_path_override: Path | None,
 @click.option("--destination", default=None, help="Shipping destination: US or CA (default US).")
 @click.option("--dry-run", "-n", is_flag=True,
               help="Print optimizer payload; do not call the optimizer API.")
-@click.option("--submit-cart", is_flag=True,
-              help="After optimizing, add the result to your ManaPool cart for review.")
 @click.option("--arb-riders", is_flag=True, default=False,
               help="After optimizing, try adding arbitrage free-riders from sellers already in the cart.")
 @click.option("--force-card", "force_cards", multiple=True, metavar="[QTY] NAME",
@@ -311,7 +309,6 @@ def optimize(
     target_cart_usd: float | None,
     destination: str | None,
     dry_run: bool,
-    submit_cart: bool,
     arb_riders: bool,
     force_cards: tuple[str, ...],
     force_off_list: bool,
@@ -517,61 +514,6 @@ def optimize(
     else:
         click.echo("\n  Warning: cart total exceeds buy list value budget.")
 
-    if submit_cart:
-        _submit_pending_order(cart, client, config, effective_max_cart, net_value)
-    else:
-        click.echo("\nRun with --submit-cart to create a pending order on ManaPool for review.")
-
-
-def _submit_pending_order(cart, client, config, max_cart_usd, net_value_usd=None):
-    """Validate and submit a CartResult as a pending order on ManaPool.
-
-    net_value_usd overrides the cart's own net value for the negative-value guard
-    (optimize passes the figure excluding forced cards).
-    """
-    if net_value_usd is None:
-        net_value_usd = cart.net_value_usd
-    if not cart.raw_cart:
-        click.echo("\nNo inventory IDs in optimizer result — cannot create order.", err=True)
-        sys.exit(1)
-    if max_cart_usd is not None and cart.total_usd > max_cart_usd:
-        click.echo(
-            f"\nRefusing to submit: cart total ${cart.total_usd:.2f} exceeds cap ${max_cart_usd:.2f}.",
-            err=True,
-        )
-        sys.exit(1)
-    if net_value_usd < 0:
-        click.echo(
-            f"\nRefusing to submit: cart net value is ${net_value_usd:.2f} (negative).",
-            err=True,
-        )
-        sys.exit(1)
-    if config.shipping_address is None:
-        click.echo(
-            "\nNo shipping_address configured. "
-            "Add it to config.yaml under optimizer.shipping_address "
-            "(fields: name, line1, city, state, postal_code, country).",
-            err=True,
-        )
-        sys.exit(1)
-    click.echo(f"\nCreating pending order ({len(cart.raw_cart)} line item(s))...")
-    try:
-        order = client.create_pending_order(cart.raw_cart, shipping_address=config.shipping_address)
-    except Exception as e:
-        click.echo(f"Order creation failed: {e}", err=True)
-        sys.exit(1)
-    totals = order.get("totals", {})
-    tax = totals.get("tax_cents", 0) / 100.0
-    total_with_tax = totals.get("total_cents", 0) / 100.0
-    net_after_tax = cart.value_budget_usd - total_with_tax
-    click.echo(f"\n  Pending order ID : {order['id']}")
-    click.echo(f"  Status           : {order.get('status', '?')}")
-    click.echo(f"  Tax              : ${tax:.2f}")
-    click.echo(f"  Total (with tax) : ${total_with_tax:.2f}")
-    click.echo(f"  Net value (after tax): ${net_after_tax:+.2f}")
-    click.echo("\nRun: manabot order-info " + order['id'])
-    log.debug("Pending order response: %s", order)
-
 
 @cli.command()
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
@@ -586,8 +528,6 @@ def _submit_pending_order(cart, client, config, max_cart_usd, net_value_usd=None
 @click.option("--target-cart-usd", type=float, default=None,
               help="Initial build target before free-rider expansion. Defaults to 80%% of --max-cart-usd.")
 @click.option("--destination", default=None, help="Shipping destination: US or CA.")
-@click.option("--submit-cart", is_flag=True,
-              help="Create a pending order on ManaPool after optimizing.")
 @click.option("--dry-run", "-n", is_flag=True,
               help="Show candidates and optimizer payload; do not call the optimizer.")
 @click.option("--min-liquidity", type=float, default=None,
@@ -603,7 +543,6 @@ def arbitrage(
     max_cart_usd: float | None,
     target_cart_usd: float | None,
     destination: str | None,
-    submit_cart: bool,
     dry_run: bool,
     min_liquidity: float | None,
     verbose: bool,
@@ -820,11 +759,6 @@ def arbitrage(
     else:
         click.echo(f"\n  Estimated profit margin: {cart.net_value_usd / cart.total_usd * 100:.1f}%")
 
-    if submit_cart:
-        _submit_pending_order(cart, client, config, effective_max_cart)
-    else:
-        click.echo("\nRun with --submit-cart to create a pending order on ManaPool for review.")
-
 
 @cli.command()
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
@@ -909,97 +843,6 @@ def scheduled(ctx: click.Context) -> None:
     except NotImplementedError as e:
         click.echo(str(e), err=True)
         sys.exit(1)
-
-
-@cli.command("order-info")
-@click.argument("order_id")
-@click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
-@click.option("--json", "dump_json", is_flag=True, default=False,
-              help="Print raw JSON response.")
-def order_info(order_id: str, config_path: Path | None, dump_json: bool) -> None:
-    """Fetch a pending order by ID and display its details.
-
-    ORDER_ID is the UUID returned by --submit-cart (e.g. 14f0fe8e-8392-...).
-    """
-    import json as _json
-    from manabot.config import load_config
-    from manabot.api.manapool import ManaPoolClient
-
-    try:
-        config = load_config(config_path)
-    except (ValueError, FileNotFoundError) as e:
-        click.echo(f"Config error: {e}", err=True)
-        sys.exit(1)
-
-    client = ManaPoolClient(
-        email=config.manapool_email,
-        token=config.manapool_token,
-    )
-
-    try:
-        order = client.get_pending_order(order_id)
-    except Exception as e:
-        click.echo(f"Error fetching order: {e}", err=True)
-        sys.exit(1)
-
-    if dump_json:
-        click.echo(_json.dumps(order, indent=2))
-        return
-
-    totals = order.get("totals", {})
-    subtotal = totals.get("subtotal_cents", 0) / 100.0
-    shipping = totals.get("shipping_cents", 0) / 100.0
-    tax = totals.get("tax_cents", 0) / 100.0
-    total = totals.get("total_cents", 0) / 100.0
-
-    click.echo(f"\nOrder ID : {order.get('id', order_id)}")
-    click.echo(f"Status   : {order.get('status', '?')}")
-
-    line_items = order.get("line_items") or order.get("items") or []
-    if line_items:
-        inv_ids = [item["inventory_id"] for item in line_items if "inventory_id" in item]
-        qty_map = {item["inventory_id"]: item.get("quantity_selected", 1)
-                   for item in line_items if "inventory_id" in item}
-        details_map: dict[str, dict] = {}
-        if inv_ids:
-            try:
-                details = client.get_inventory_details(inv_ids)
-                details_map = {d["id"]: d for d in details if "id" in d}
-            except Exception as e:
-                click.echo(f"  (Could not fetch card details: {e})", err=True)
-
-        click.echo(f"\nLine items ({len(line_items)}):")
-        for inv_id in inv_ids:
-            qty = qty_map.get(inv_id, 1)
-            detail = details_map.get(inv_id)
-            if detail:
-                prod = detail.get("product", {}).get("single", {})
-                name = prod.get("name", "?")
-                set_code = prod.get("set", "?").upper()
-                cond = prod.get("condition_id", "?")
-                finish = prod.get("finish_id", "?")
-                price = detail.get("price_cents", 0) / 100.0
-                click.echo(f"  {qty}x {name:<40s} [{set_code}, {cond}, {finish}]  ${price:.2f}")
-            else:
-                click.echo(f"  {qty}x {inv_id}")
-
-    fees = totals.get("buyer_fee_cents", totals.get("fees_cents", totals.get("fee_cents", 0))) / 100.0
-    click.echo(f"\n  Subtotal : ${subtotal:.2f}")
-    click.echo(f"  Shipping : ${shipping:.2f}")
-    click.echo(f"  Fees     : ${fees:.2f}")
-    click.echo(f"  Tax      : ${tax:.2f}")
-    click.echo(f"  Total    : ${total:.2f}")
-
-    buyer_order = order.get("order")
-    if buyer_order:
-        click.echo(f"\nBuyer order ID : {buyer_order.get('id', '?')}")
-
-    # Dump keys we don't recognise so nothing is silently hidden
-    known = {"id", "status", "totals", "line_items", "items", "order",
-             "shipping_address", "billing_address", "created_at", "updated_at"}
-    extra = {k: v for k, v in order.items() if k not in known}
-    if extra:
-        click.echo(f"\nAdditional fields: {_json.dumps(extra, indent=2)}")
 
 
 @cli.command("check-inventory")

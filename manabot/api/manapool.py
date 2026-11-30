@@ -499,73 +499,6 @@ class ManaPoolClient:
             )
         return best
 
-    def create_pending_order(
-        self,
-        raw_cart: list[dict],
-        shipping_address: dict | None = None,
-    ) -> dict:
-        """POST /buyer/orders/pending-orders — create a pending order for human review.
-
-        raw_cart is the list of {inventory_id, quantity_selected} dicts returned
-        by run_optimizer(). Creates the order in "pending" status — it does NOT
-        charge or process a payment. Call purchase_order() to finalise.
-
-        shipping_address (optional): dict with line1, city, state, postal_code, country.
-        If provided, taxes are calculated against it. Required before purchase.
-
-        Response fields: id, status, totals (subtotal_cents, shipping_cents,
-        tax_cents, total_cents), order (null while pending).
-        """
-        url = f"{self.BASE_URL}/buyer/orders/pending-orders"
-        payload: dict = {"line_items": raw_cart}
-        if shipping_address:
-            payload["shipping_address"] = shipping_address
-        try:
-            resp = self._session.post(url, json=payload, timeout=30)
-            resp.raise_for_status()
-        except requests.HTTPError as e:
-            raise ManaPoolAPIError(
-                f"HTTP {e.response.status_code} from POST /buyer/orders/pending-orders: {e.response.text[:200]}"
-            ) from e
-        except (requests.ConnectionError, requests.Timeout) as e:
-            raise ManaPoolAPIError("Network error creating pending order") from e
-        return resp.json()
-
-    def purchase_order(
-        self,
-        pending_order_id: str,
-        payment_method: str,
-        billing_address: dict,
-        shipping_address: dict,
-    ) -> dict:
-        """POST /buyer/orders/pending-orders/{id}/purchase — finalise a pending order.
-
-        This charges the account and places the order. Only call after human review.
-
-        payment_method: currently only "user_credit" is supported by the API.
-        billing_address / shipping_address: dicts with line1, city, state (2-char),
-        postal_code, country ("US" or "CA").
-
-        Response: same pending-order shape with status="completed" and
-        order.id set to the created buyer order ID.
-        """
-        url = f"{self.BASE_URL}/buyer/orders/pending-orders/{pending_order_id}/purchase"
-        payload = {
-            "payment_method": payment_method,
-            "billing_address": billing_address,
-            "shipping_address": shipping_address,
-        }
-        try:
-            resp = self._session.post(url, json=payload, timeout=30)
-            resp.raise_for_status()
-        except requests.HTTPError as e:
-            raise ManaPoolAPIError(
-                f"HTTP {e.response.status_code} from POST /buyer/orders/pending-orders/{pending_order_id}/purchase: {e.response.text[:200]}"
-            ) from e
-        except (requests.ConnectionError, requests.Timeout) as e:
-            raise ManaPoolAPIError("Network error purchasing order") from e
-        return resp.json()
-
     def get_inventory_details(self, inventory_ids: list[str]) -> list[dict]:
         """GET /inventory/listings?id[]=... — resolve inventory IDs to card details.
 
@@ -589,20 +522,6 @@ class ManaPoolClient:
         except (requests.ConnectionError, requests.Timeout) as e:
             raise ManaPoolAPIError("Network error fetching inventory details") from e
         return resp.json().get("inventory_items", [])
-
-    def get_pending_order(self, pending_order_id: str) -> dict:
-        """GET /buyer/orders/pending-orders/{id} — fetch a pending order by ID."""
-        url = f"{self.BASE_URL}/buyer/orders/pending-orders/{pending_order_id}"
-        try:
-            resp = self._session.get(url, timeout=30)
-            resp.raise_for_status()
-        except requests.HTTPError as e:
-            raise ManaPoolAPIError(
-                f"HTTP {e.response.status_code} from GET /buyer/orders/pending-orders/{pending_order_id}: {e.response.text[:400]}"
-            ) from e
-        except (requests.ConnectionError, requests.Timeout) as e:
-            raise ManaPoolAPIError("Network error fetching pending order") from e
-        return resp.json()
 
     def get_seller_inventory(self, min_quantity: int = 1) -> list[SellerListing]:
         """GET /seller/inventory — all our ManaPool listings with qty >= min_quantity (cursor-paginated)."""

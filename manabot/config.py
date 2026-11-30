@@ -47,9 +47,6 @@ class Config:
     sell_rules_path: Path = Path("data/sell_rules.csv")
     catalog_cache_path: Path = Path("data/manapool_catalog.json.gz")
     tcg_cache_dir: Path = Path("data/tcgtracking")
-    # Required for pending order creation/purchase: name, line1, city, state (2-char), postal_code, country
-    shipping_address: dict | None = None
-    billing_address: dict | None = None  # defaults to shipping_address if not set
     # schedule_cron: str | None = None  # future: APScheduler cron expression
 
 
@@ -106,14 +103,6 @@ def load_config(config_path: Path | None = None) -> Config:
             base["optimizer_destination"] = str(optimizer["destination"])
         if "min_market_price_usd" in optimizer:
             base["arbitrage_min_market_price_usd"] = float(optimizer["min_market_price_usd"])
-        if "shipping_address" in optimizer:
-            addr = {k: str(v) if k == "postal_code" else v
-                    for k, v in optimizer["shipping_address"].items()}
-            base["shipping_address"] = addr
-        if "billing_address" in optimizer:
-            addr = {k: str(v) if k == "postal_code" else v
-                    for k, v in optimizer["billing_address"].items()}
-            base["billing_address"] = addr
         pricer = raw.get("pricer", {})
         if "race_to_bottom_threshold" in pricer:
             base["pricer_race_to_bottom_threshold"] = float(pricer["race_to_bottom_threshold"])
@@ -241,6 +230,4 @@ def load_config(config_path: Path | None = None) -> Config:
         pricer_bounds_report_pct=base.get("pricer_bounds_report_pct", 0.15),
         sell_rules_path=base.get("sell_rules_path", Path("data/sell_rules.csv")),
         catalog_cache_path=base.get("catalog_cache_path", Path("data/manapool_catalog.json.gz")),
-        shipping_address=base.get("shipping_address", None),
-        billing_address=base.get("billing_address", None),
     )
