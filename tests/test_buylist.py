@@ -672,7 +672,7 @@ class _StubScryfallClient:
             raise ScryfallAPIError(f"not found: {scryfall_id}")
         return {"name": self._by_id[scryfall_id]}
 
-    def resolve_canonical_name(self, name: str) -> str | None:
+    def resolve_canonical_name(self, name: str, raise_errors: bool = False) -> str | None:
         return self._by_name.get(name)
 
 
@@ -779,6 +779,56 @@ def test_validate_and_fix_names_keeps_both_faces_when_row_names_both(tmp_path):
     changes = validate_and_fix_names(path, client)
 
     assert changes[0]["new_name"] == "Bind // Liberate"
+
+
+class _FailingScryfallClient(_StubScryfallClient):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def resolve_canonical_name(self, name, raise_errors=False):
+        from manabot.api.scryfall import ScryfallAPIError
+        self.calls += 1
+        raise ScryfallAPIError("HTTP 429")
+
+
+class _StubBulk:
+    def __init__(self, names):
+        self._names = names
+
+    def canonical_name(self, name):
+        return self._names.get(name)
+
+
+def test_validate_and_fix_names_lookup_errors_are_not_reported_as_unresolved(tmp_path):
+    """Nightly 2026-11-30: Scryfall rate-limited the check and 379 real cards (Lightning
+    Bolt among them) were reported as unresolvable. Failures are skipped, and after a
+    few in a row the rest of the file is left alone."""
+    path = tmp_path / "bl.csv"
+    for i in range(10):
+        append_to_buylist(path, _make_item(card_name=f"Card {i}"))
+    client = _FailingScryfallClient()
+    before = path.read_bytes()
+
+    assert validate_and_fix_names(path, client) == []
+    assert client.calls == 5
+    assert path.read_bytes() == before
+
+
+def test_validate_and_fix_names_uses_local_bulk_before_api(tmp_path):
+    path = tmp_path / "bl.csv"
+    append_to_buylist(path, _make_item(card_name="Lightning Bolt"))
+    append_to_buylist(path, _make_item(card_name="Dain Ironfoot"))
+    append_to_buylist(path, _make_item(card_name="Glenn, the Voice of Calm"))
+    bulk = _StubBulk({"Lightning Bolt": "Lightning Bolt", "Dain Ironfoot": "Dáin Ironfoot"})
+    client = _StubScryfallClient(by_name={"Glenn, the Voice of Calm": "Gregor, Shrewd Magistrate"})
+
+    changes = validate_and_fix_names(path, client, bulk=bulk)
+
+    assert [(c["card_name"], c["new_name"]) for c in changes] == [
+        ("Dain Ironfoot", "Dáin Ironfoot"),
+        ("Glenn, the Voice of Calm", "Gregor, Shrewd Magistrate"),  # not local: API fuzzy
+    ]
 
 
 def test_validate_and_fix_names_pinned_lookup_failure_leaves_row_unchanged(tmp_path):

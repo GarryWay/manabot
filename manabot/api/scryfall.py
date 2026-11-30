@@ -16,14 +16,26 @@ class ScryfallAPIError(Exception):
     pass
 
 
+def _retry_after_s(resp: requests.Response, default: float) -> float:
+    try:
+        return min(60.0, max(0.0, float(resp.headers.get("Retry-After", ""))))
+    except ValueError:
+        return default
+
+
 class ScryfallClient:
     """Scryfall API client with in-memory caching and rate limiting.
 
-    Scryfall guidelines: max 10 req/sec, be respectful. We enforce 100ms
-    between requests to stay well within limits.
+    Scryfall allows ~10 requests/sec in general but only ~2/sec on its search-style
+    endpoints (/cards/named among them), so those get 500 ms spacing; a 429 waits out
+    Retry-After and retries. At 100 ms everywhere, the nightly name check of ~400 rows
+    was refused after the first few dozen (2026-11-30).
     """
     BASE_URL = "https://api.scryfall.com"
     _MIN_DELAY = 0.1  # seconds between requests
+    _SLOW_PATHS = ("/cards/named", "/cards/search", "/cards/random", "/cards/collection")
+    _SLOW_DELAY = 0.5
+    _429_RETRIES = 3
 
     def __init__(self) -> None:
         self._session = requests.Session()
@@ -52,13 +64,17 @@ class ScryfallClient:
         log.warning("Could not resolve Scryfall ID for %r", name)
         return None
 
-    def resolve_canonical_name(self, name: str) -> Optional[str]:
+    def resolve_canonical_name(self, name: str, raise_errors: bool = False) -> Optional[str]:
         """Return Scryfall's own spelling for a card name query, or None if no match.
 
         Same exact-then-fuzzy strategy as lookup_by_name(), but returns the card's
         `name` field instead of its id — for correcting a misspelled buy list entry's
         display text without pinning it to one specific printing (name-based matching
         should keep considering every printing, same as before the fix).
+
+        None means Scryfall has no such card. A failed lookup (not a 404) also returns
+        None unless raise_errors, which re-raises it so callers can tell "no such card"
+        from "couldn't check".
         """
         for strategy, params in [("exact", {"exact": name}), ("fuzzy", {"fuzzy": name})]:
             try:
@@ -70,6 +86,8 @@ class ScryfallClient:
             except ScryfallAPIError as e:
                 if "404" in str(e):
                     continue  # try fuzzy next
+                if raise_errors:
+                    raise
                 log.warning("Scryfall name lookup failed for %r: %s", name, e)
                 return None
         log.warning("Could not resolve a Scryfall name match for %r", name)
@@ -138,22 +156,30 @@ class ScryfallClient:
         return True
 
     def _get(self, path: str, params: Optional[dict] = None) -> dict:
-        self._rate_limit()
         url = f"{self.BASE_URL}{path}"
-        try:
-            resp = self._session.get(url, params=params, timeout=10)
-            resp.raise_for_status()
-        except requests.HTTPError as e:
-            raise ScryfallAPIError(f"HTTP {e.response.status_code} from {url}") from e
-        except requests.ConnectionError as e:
-            raise ScryfallAPIError(f"Connection error fetching {url}") from e
-        except requests.Timeout as e:
-            raise ScryfallAPIError(f"Timeout fetching {url}") from e
-        finally:
-            self._last_request_time = time.monotonic()
-        return resp.json()
+        for attempt in range(self._429_RETRIES + 1):
+            self._rate_limit(path)
+            try:
+                resp = self._session.get(url, params=params, timeout=10)
+                if resp.status_code == 429 and attempt < self._429_RETRIES:
+                    wait = _retry_after_s(resp, default=2.0 * (attempt + 1))
+                    log.info("Scryfall rate limit (429) on %s, waiting %.0fs", path, wait)
+                    time.sleep(wait)
+                    continue
+                resp.raise_for_status()
+            except requests.HTTPError as e:
+                raise ScryfallAPIError(f"HTTP {e.response.status_code} from {url}") from e
+            except requests.ConnectionError as e:
+                raise ScryfallAPIError(f"Connection error fetching {url}") from e
+            except requests.Timeout as e:
+                raise ScryfallAPIError(f"Timeout fetching {url}") from e
+            finally:
+                self._last_request_time = time.monotonic()
+            return resp.json()
+        raise ScryfallAPIError(f"HTTP 429 from {url}")  # unreachable: the last attempt raises above
 
-    def _rate_limit(self) -> None:
+    def _rate_limit(self, path: str = "") -> None:
+        delay = self._SLOW_DELAY if path.startswith(self._SLOW_PATHS) else self._MIN_DELAY
         elapsed = time.monotonic() - self._last_request_time
-        if elapsed < self._MIN_DELAY:
-            time.sleep(self._MIN_DELAY - elapsed)
+        if elapsed < delay:
+            time.sleep(delay - elapsed)

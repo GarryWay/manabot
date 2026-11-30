@@ -219,6 +219,9 @@ class ScryfallBulk:
         # card_name (lowered) → (usd, usd_foil, sanctioned)
         self._data: dict[str, tuple[Optional[float], Optional[float], bool]] = {}
         self._token_names: set[str] = set()
+        # normalized name (accents/case/punctuation folded) -> Scryfall's spelling;
+        # two-faced cards also under their front face unless a real card has that name
+        self._canonical: dict[str, str] = {}
         # set_code (lowered) → release date
         self._set_release_dates: dict[str, date] = {}
         # set_code (lowered) → Scryfall set_type string
@@ -241,9 +244,16 @@ class ScryfallBulk:
         with self._path.open(encoding="utf-8") as f:
             cards = json.load(f)
 
+        from manabot.matcher import _normalize_name
+
+        fronts: dict[str, str] = {}
         for card in cards:
             name: str = card.get("name", "")
             layout: str = card.get("layout", "")
+            if name and layout not in _TOKEN_LAYOUTS:
+                self._canonical.setdefault(_normalize_name(name), name)
+                if " // " in name:
+                    fronts.setdefault(_normalize_name(name.split(" // ")[0]), name)
             prices = card.get("prices", {})
             usd = float(prices["usd"]) if prices.get("usd") else None
             usd_foil = float(prices["usd_foil"]) if prices.get("usd_foil") else None
@@ -278,6 +288,8 @@ class ScryfallBulk:
                 if set_type:
                     self._set_types[set_code.lower()] = set_type
 
+        for key, name in fronts.items():
+            self._canonical.setdefault(key, name)
         log.info("Loaded %d Scryfall card entries (%d sets)", len(self._data), len(self._set_release_dates))
         self._loaded = True
 
@@ -340,6 +352,16 @@ class ScryfallBulk:
         if entry is None:
             return None
         return entry[1] if foil else entry[0]
+
+    def canonical_name(self, card_name: str) -> Optional[str]:
+        """Scryfall's spelling of a card name, matched ignoring accents, case and
+        punctuation; a two-faced card's front face finds the full name. None when the
+        file isn't loaded or has no such card (typos are left to the API's fuzzy match)."""
+        from manabot.matcher import _normalize_name
+
+        self._ensure_loaded()
+        return (self._canonical.get(_normalize_name(card_name))
+                or self._canonical.get(_normalize_name(card_name.split("/")[0])))
 
     @property
     def available(self) -> bool:

@@ -74,7 +74,8 @@ def schedule_daily_price_update(config: Config) -> None:
 
         try:
             log.info("Buy list name validation starting (%s)...", config.buylist_path)
-            changes = validate_and_fix_names(config.buylist_path, ScryfallClient())
+            from manabot.api.scryfall_bulk import ScryfallBulk
+            changes = validate_and_fix_names(config.buylist_path, ScryfallClient(), bulk=ScryfallBulk())
             corrected = [c for c in changes if c["action"] == "corrected"]
             unresolved = [c for c in changes if c["action"] == "unresolved"]
             if corrected:

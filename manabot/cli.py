@@ -215,7 +215,8 @@ def validate_buylist(
             from manabot.buylist import validate_and_fix_names
 
             click.echo("\nChecking card names against Scryfall...")
-            changes = validate_and_fix_names(buylist_path, ScryfallClient())
+            from manabot.api.scryfall_bulk import ScryfallBulk
+            changes = validate_and_fix_names(buylist_path, ScryfallClient(), bulk=ScryfallBulk())
             corrected = [c for c in changes if c["action"] == "corrected"]
             unresolved = [c for c in changes if c["action"] == "unresolved"]
 

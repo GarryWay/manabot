@@ -18,7 +18,8 @@ def _card(scryfall_id=BOLT_ID, name="Lightning Bolt", flavor_name=None, promo_ty
 
 
 @pytest.fixture
-def client() -> ScryfallClient:
+def client(monkeypatch) -> ScryfallClient:
+    monkeypatch.setattr("manabot.api.scryfall.time.sleep", lambda s: None)
     return ScryfallClient()
 
 
@@ -228,3 +229,30 @@ def test_enrich_buylist_keeps_none_when_not_found():
     client = ScryfallClient()
     enrich_buylist([item], client)
     assert item.scryfall_id is None
+
+
+# --- rate limiting
+
+@resp_mock.activate
+def test_get_retries_after_429(client):
+    resp_mock.add(resp_mock.GET, f"{BASE}/cards/named", status=429, headers={"Retry-After": "1"})
+    resp_mock.add(resp_mock.GET, f"{BASE}/cards/named", json=_card())
+    assert client.resolve_canonical_name("Lightning Bolt") == "Lightning Bolt"
+    assert len(resp_mock.calls) == 2
+
+
+@resp_mock.activate
+def test_resolve_canonical_name_raise_errors_distinguishes_failure_from_not_found(client):
+    for _ in range(4):
+        resp_mock.add(resp_mock.GET, f"{BASE}/cards/named", status=429)
+    assert client.resolve_canonical_name("Lightning Bolt") is None
+    for _ in range(4):
+        resp_mock.add(resp_mock.GET, f"{BASE}/cards/named", status=429)
+    with pytest.raises(ScryfallAPIError):
+        client.resolve_canonical_name("Lightning Bolt", raise_errors=True)
+
+
+def test_name_endpoint_spaced_wider_than_card_endpoint():
+    c = ScryfallClient()
+    assert c._SLOW_DELAY >= 0.5 > c._MIN_DELAY
+    assert "/cards/named".startswith(c._SLOW_PATHS)

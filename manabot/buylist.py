@@ -10,6 +10,7 @@ from manabot.models import BuyListItem, Condition, Finish
 
 if TYPE_CHECKING:
     from manabot.api.scryfall import ScryfallClient
+    from manabot.api.scryfall_bulk import ScryfallBulk
 
 log = logging.getLogger(__name__)
 
@@ -339,10 +340,19 @@ def _name_ok(card_name: str, canonical: str) -> bool:
 
 
 def _corrected_name(card_name: str, canonical: str) -> str:
-    return canonical if "//" in card_name else canonical.split(" // ")[0]
+    return canonical if "/" in card_name else canonical.split(" // ")[0]
 
 
-def validate_and_fix_names(path: Path, scryfall_client: "ScryfallClient") -> list[dict[str, str]]:
+# Stop checking after this many Scryfall failures in a row (rate limited or down): the
+# rest would fail too, and a failure must not be reported as an unknown card name.
+_MAX_CONSECUTIVE_LOOKUP_ERRORS = 5
+
+
+def validate_and_fix_names(
+    path: Path,
+    scryfall_client: "ScryfallClient",
+    bulk: "ScryfallBulk | None" = None,
+) -> list[dict[str, str]]:
     """Check every buy list row's card_name against Scryfall and correct it in place
     when it doesn't match Scryfall's own spelling (e.g. a typo like "Hinnata the Dawn
     Crowned" for "Hinata, Dawn-Crowned").
@@ -363,6 +373,12 @@ def validate_and_fix_names(path: Path, scryfall_client: "ScryfallClient") -> lis
     the full name are both accepted. A misspelled name is corrected to the front face,
     or to the full name when the row spells out both faces (a split card's front half
     can be another card's name, e.g. "Bind" vs "Bind // Liberate").
+
+    Unpinned names are checked against the local oracle file first (bulk; no network,
+    accents and case ignored); only names it doesn't know (typos, Universes Beyond
+    printed names) go to the Scryfall API's fuzzy match. A failed API lookup is logged
+    and skipped, never reported as unresolved; after _MAX_CONSECUTIVE_LOOKUP_ERRORS
+    failures in a row the remaining rows are skipped.
 
     A name with no exact or fuzzy Scryfall match at all is left untouched and reported
     as 'unresolved' rather than 'corrected' — it may be for an un-cataloged card
@@ -387,21 +403,30 @@ def validate_and_fix_names(path: Path, scryfall_client: "ScryfallClient") -> lis
 
     changes: list[dict[str, str]] = []
     changed = False
+    errors_in_a_row = 0
 
-    for row in rows:
+    for n, row in enumerate(rows):
         card_name = (row.get("card_name") or "").strip()
         if not card_name:
             continue
         scryfall_id = (row.get("scryfall_id") or "").strip()
 
-        try:
-            if scryfall_id:
-                canonical = scryfall_client.get_card_metadata(scryfall_id).get("name")
-            else:
-                canonical = scryfall_client.resolve_canonical_name(card_name)
-        except ScryfallAPIError as e:
-            log.warning("Could not verify card_name %r: %s", card_name, e)
-            continue
+        canonical = None if scryfall_id or bulk is None else bulk.canonical_name(card_name)
+        if canonical is None:
+            try:
+                if scryfall_id:
+                    canonical = scryfall_client.get_card_metadata(scryfall_id).get("name")
+                else:
+                    canonical = scryfall_client.resolve_canonical_name(card_name, raise_errors=True)
+                errors_in_a_row = 0
+            except ScryfallAPIError as e:
+                log.warning("Could not verify card_name %r: %s", card_name, e)
+                errors_in_a_row += 1
+                if errors_in_a_row >= _MAX_CONSECUTIVE_LOOKUP_ERRORS:
+                    log.warning("Scryfall lookups keep failing; skipping the remaining %d row(s)",
+                                len(rows) - n - 1)
+                    break
+                continue
 
         if not canonical:
             changes.append({

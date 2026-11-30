@@ -405,3 +405,34 @@ def test_load_token_scryfall_ids(tmp_path):
             f.write(json.dumps(c) + "\n")
     assert load_token_scryfall_ids(path) == {"tok-1", "tok-2", "dft-1", "emb-1"}
     assert load_token_scryfall_ids(tmp_path / "missing.jsonl.gz") is None
+
+
+# --- canonical_name (nightly buy list name check, no network)
+
+def test_canonical_name_folds_accents_case_and_finds_front_face(tmp_path):
+    cards = [
+        {"name": "Dáin Ironfoot", "layout": "normal"},
+        {"name": "Glóin the Mighty // Easy Pickings", "layout": "adventure"},
+        {"name": "Charred Foyer // Warped Space", "layout": "split"},
+    ]
+    bulk = ScryfallBulk(_write_bulk(cards, tmp_path))
+    assert bulk.canonical_name("Dain Ironfoot") == "Dáin Ironfoot"
+    assert bulk.canonical_name("Gloin the MIghty") == "Glóin the Mighty // Easy Pickings"
+    assert bulk.canonical_name("Charred Foyer/Warped Space") == "Charred Foyer // Warped Space"
+    assert bulk.canonical_name("Not A Real Card") is None
+
+
+def test_canonical_name_real_card_wins_over_split_card_front_half(tmp_path):
+    cards = [{"name": "Bind // Liberate", "layout": "split"}, {"name": "Bind", "layout": "normal"}]
+    bulk = ScryfallBulk(_write_bulk(cards, tmp_path))
+    assert bulk.canonical_name("Bind") == "Bind"
+    assert bulk.canonical_name("Bind // Liberate") == "Bind // Liberate"
+
+
+def test_canonical_name_ignores_tokens(tmp_path):
+    bulk = ScryfallBulk(_write_bulk([_TOKEN_STONEFORGED], tmp_path))
+    assert bulk.canonical_name("Stoneforged Blade") is None
+
+
+def test_canonical_name_without_file_is_none(tmp_path):
+    assert ScryfallBulk(tmp_path / "missing.json").canonical_name("Lightning Bolt") is None
