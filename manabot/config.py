@@ -28,7 +28,6 @@ class Config:
     optimizer_over_budget_pct: float = 0.0   # allow items up to this % above max_price
     optimizer_max_cart_usd: float | None = None  # hard spending cap per run (None = no limit)
     optimizer_target_cart_usd: float | None = None  # initial build budget (leaves headroom for expansion)
-    optimizer_max_iterations: int = 5        # max removal trials per optimize run
     optimizer_destination: str = "US"        # shipping destination country code
     arbitrage_min_market_price_usd: float = 2.00  # NM floor below this = skip card entirely
     arbitrage_min_liquidity_sales: float = 0.0    # min sales/30d to include in arb (0 = no filter)
@@ -103,8 +102,6 @@ def load_config(config_path: Path | None = None) -> Config:
             base["optimizer_max_cart_usd"] = float(optimizer["max_cart_usd"])
         if "target_cart_usd" in optimizer:
             base["optimizer_target_cart_usd"] = float(optimizer["target_cart_usd"])
-        if "max_iterations" in optimizer:
-            base["optimizer_max_iterations"] = int(optimizer["max_iterations"])
         if "destination" in optimizer:
             base["optimizer_destination"] = str(optimizer["destination"])
         if "min_market_price_usd" in optimizer:
@@ -178,8 +175,6 @@ def load_config(config_path: Path | None = None) -> Config:
         base["optimizer_max_cart_usd"] = float(os.environ["OPTIMIZER_MAX_CART_USD"])
     if os.getenv("OPTIMIZER_TARGET_CART_USD"):
         base["optimizer_target_cart_usd"] = float(os.environ["OPTIMIZER_TARGET_CART_USD"])
-    if os.getenv("OPTIMIZER_MAX_ITERATIONS"):
-        base["optimizer_max_iterations"] = int(os.environ["OPTIMIZER_MAX_ITERATIONS"])
     if os.getenv("OPTIMIZER_DESTINATION"):
         base["optimizer_destination"] = os.environ["OPTIMIZER_DESTINATION"]
     if os.getenv("PRICER_RACE_TO_BOTTOM_THRESHOLD"):
@@ -233,7 +228,6 @@ def load_config(config_path: Path | None = None) -> Config:
         optimizer_over_budget_pct=base.get("optimizer_over_budget_pct", 0.0),
         optimizer_max_cart_usd=base.get("optimizer_max_cart_usd", None),
         optimizer_target_cart_usd=base.get("optimizer_target_cart_usd", None),
-        optimizer_max_iterations=base.get("optimizer_max_iterations", 5),
         optimizer_destination=base.get("optimizer_destination", "US"),
         arbitrage_min_market_price_usd=base.get("arbitrage_min_market_price_usd", 2.00),
         arbitrage_min_liquidity_sales=base.get("arbitrage_min_liquidity_sales", 0.0),

@@ -21,7 +21,7 @@ Commands
 Parameters of note:
   /optimize margin_pct     — require cards to be X% below max price (replaces over_budget_pct)
   /optimize target_cart_usd — initial budget before free-rider expansion
-  /optimize|/arbitrage max_iterations — override removal trial count for large carts
+  /optimize|/arbitrage — each run spends up to ManaPool's 30 optimizer calls/hour
 
 Install deps:  pip install ".[full]"
 Start the bot: python -m manabot bot
@@ -223,8 +223,8 @@ async def _notify_dead_interaction(interaction: discord.Interaction, message: st
 
 
 # Discord interaction (followup webhook) tokens are valid for ~15 minutes from the
-# initial response. Long-running commands (e.g. /optimize with a high max_iterations
-# on a big buy list) can outlive that — leave a safety margin rather than finding out
+# initial response. Long-running commands (e.g. /optimize, which can spend up to 30
+# optimizer calls) can outlive that — leave a safety margin rather than finding out
 # via a failed followup.send().
 _INTERACTION_TOKEN_SAFE_WINDOW = timedelta(minutes=13)
 
@@ -319,7 +319,6 @@ def _optimize_pipeline(
     exclude_preorder: bool,
     forced_card_names: frozenset[str] | None = None,
     target_cart_usd: float | None = None,
-    max_iterations: int | None = None,
     forced_quantities: dict[str, int] | None = None,
     force_off_list: bool = False,
     force_condition: str = "MP",
@@ -381,13 +380,11 @@ def _optimize_pipeline(
             arb_results = arb.candidates_to_match_results(arb_candidates)
             arb_expansion = opt.build_request_items(arb_results, over_budget_pct=0.0)
 
-    effective_max_iter = max_iterations if max_iterations is not None else config.optimizer_max_iterations
     cart = opt.find_best_cart(
         results, client,
         over_budget_pct=over_budget_pct,
         target_cart_usd=target_cart_usd if target_cart_usd is not None else config.optimizer_target_cart_usd,
         max_cart_usd=max_cart_usd,
-        max_iterations=effective_max_iter,
         destination_country=config.optimizer_destination,
         scryfall=scryfall_bulk if scryfall_bulk.available else None,
         exclude_preorder=exclude_preorder,
@@ -412,7 +409,7 @@ def _optimize_pipeline(
     forced_cost, net_value = opt.split_forced_value(cart, forced_card_names or frozenset())
     return {
         "items": items_data,
-        "subtotal": cart.subtotal_usd, "shipping": cart.shipping_usd,
+        "optimizer_calls": cart.optimizer_calls, "subtotal": cart.subtotal_usd, "shipping": cart.shipping_usd,
         "fees": cart.fees_usd, "total": cart.total_usd,
         "value_budget": cart.value_budget_usd, "net_value": net_value,
         "forced_cost": forced_cost,
@@ -426,7 +423,6 @@ def _arbitrage_pipeline(
     min_quantity: int,
     max_cart_usd: float | None,
     target_cart_usd: float | None = None,
-    max_iterations: int | None = None,
 ) -> dict:
     from manabot.api.manapool import ManaPoolClient
     from manabot.api.scryfall import ScryfallClient
@@ -465,13 +461,11 @@ def _arbitrage_pipeline(
     if not prebuilt:
         return {"error": "No eligible items after optimizer filtering"}
 
-    effective_max_iter = max_iterations if max_iterations is not None else config.optimizer_max_iterations
     cart = opt.find_best_cart(
         match_results, client,
         over_budget_pct=0.0,
         target_cart_usd=target_cart_usd if target_cart_usd is not None else config.optimizer_target_cart_usd,
         max_cart_usd=max_cart_usd,
-        max_iterations=effective_max_iter,
         destination_country=config.optimizer_destination,
         preselected=prebuilt,
     )
@@ -488,7 +482,7 @@ def _arbitrage_pipeline(
     _attach_pinned_printings(items_data, cart.items, scryfall_client)
     return {
         "items": items_data, "candidate_count": len(candidates),
-        "subtotal": cart.subtotal_usd, "shipping": cart.shipping_usd,
+        "optimizer_calls": cart.optimizer_calls, "subtotal": cart.subtotal_usd, "shipping": cart.shipping_usd,
         "fees": cart.fees_usd, "total": cart.total_usd, "net_value": cart.net_value_usd,
     }
 
@@ -764,7 +758,6 @@ def create_bot(config: Config) -> _ManabotClient:
         margin_pct="Require cards to be at least X% below your max price (default 0; negative allows going over budget)",
         target_cart_usd="Build to this subtotal first, then look for free-rider opportunities (0 = no target)",
         max_cart_usd="Hard spending cap in USD (0 = no cap)",
-        max_iterations="Optimizer removal trials — increase for large carts (0 = use config default)",
         arb_riders="Pad cart with arbitrage free-riders from existing sellers",
         exclude_preorder="Exclude pre-order listings (default True)",
         force_cards="Pipe-separated cards to force in; prefix a qty to override the buy list (e.g. 2 Bolt|Sol Ring)",
@@ -779,7 +772,6 @@ def create_bot(config: Config) -> _ManabotClient:
         margin_pct: float = 0.0,
         target_cart_usd: float = 0.0,
         max_cart_usd: float = 0.0,
-        max_iterations: int = 0,
         arb_riders: bool = False,
         exclude_preorder: bool = True,
         force_cards: str = "",
@@ -792,13 +784,12 @@ def create_bot(config: Config) -> _ManabotClient:
         over_budget_pct = -margin_pct
         max_cart = max_cart_usd if max_cart_usd > 0 else None
         target_cart = target_cart_usd if target_cart_usd > 0 else None
-        max_iter = max_iterations if max_iterations > 0 else None
         from manabot.optimizer import parse_forced_cards
         forced_names, forced_qty = parse_forced_cards(force_cards.split("|"))
         try:
             data = await asyncio.to_thread(
                 _optimize_pipeline, bot.config, over_budget_pct, max_cart, arb_riders, exclude_preorder,
-                forced_names or None, target_cart, max_iter, forced_qty or None, force_off_list, force_condition,
+                forced_names or None, target_cart, forced_qty or None, force_off_list, force_condition,
             )
         except Exception as e:
             log.exception("optimize pipeline error")
@@ -832,7 +823,7 @@ def create_bot(config: Config) -> _ManabotClient:
             value=f"${data['net_value']:+.2f}  {'✓ profitable' if data['is_profitable'] else '⚠ over budget'}",
             inline=True,
         )
-        embed.set_footer(text="Cart saved — use /mark-purchased after completing your order.")
+        embed.set_footer(text=f"{data['optimizer_calls']} optimizer call(s) used · Cart saved — use /mark-purchased after completing your order.")
 
         lines = []
         for x in items:
@@ -851,7 +842,6 @@ def create_bot(config: Config) -> _ManabotClient:
         min_quantity="Minimum available quantity (default 20)",
         target_cart_usd="Build to this subtotal first, then look for free-rider opportunities (0 = no target)",
         max_cart_usd="Hard spending cap in USD (0 = no cap)",
-        max_iterations="Optimizer removal trials — increase for large carts (0 = use config default)",
     )
     async def cmd_arbitrage(
         interaction: discord.Interaction,
@@ -859,16 +849,14 @@ def create_bot(config: Config) -> _ManabotClient:
         min_quantity: int = 20,
         target_cart_usd: float = 0.0,
         max_cart_usd: float = 0.0,
-        max_iterations: int = 0,
     ) -> None:
         await interaction.response.defer(thinking=True)
         started_at = datetime.now(timezone.utc)
         max_cart = max_cart_usd if max_cart_usd > 0 else None
         target_cart = target_cart_usd if target_cart_usd > 0 else None
-        max_iter = max_iterations if max_iterations > 0 else None
         try:
             data = await asyncio.to_thread(
-                _arbitrage_pipeline, bot.config, min_discount_pct, min_quantity, max_cart, target_cart, max_iter,
+                _arbitrage_pipeline, bot.config, min_discount_pct, min_quantity, max_cart, target_cart,
             )
         except Exception as e:
             log.exception("arbitrage pipeline error")
@@ -893,7 +881,7 @@ def create_bot(config: Config) -> _ManabotClient:
         embed.add_field(name="Fees", value=f"${data['fees']:.2f}", inline=True)
         embed.add_field(name="Total", value=f"${data['total']:.2f}", inline=True)
         embed.add_field(name="Net value (resale)", value=f"${data['net_value']:+.2f}", inline=True)
-        embed.set_footer(text="Cart saved — use /mark-purchased after completing your order.")
+        embed.set_footer(text=f"{data['optimizer_calls']} optimizer call(s) used · Cart saved — use /mark-purchased after completing your order.")
 
         lines = []
         for x in items:

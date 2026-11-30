@@ -101,7 +101,7 @@ python -m manabot run --buylist data/buylist.csv --dry-run
 
 # Run the cart optimizer (maximizes net value across available sellers)
 python -m manabot optimize --buylist data/buylist.csv --dry-run
-python -m manabot optimize --over-budget-pct 10 --max-iterations 5
+python -m manabot optimize --max-cart-usd 250
 
 # Price history for a specific card
 python -m manabot history --card "Lightning Bolt" --days 30
@@ -145,8 +145,8 @@ Or via `setup_bot.py` — it registers a startup service automatically (systemd 
 | Command | Parameters | Description |
 |---------|-----------|-------------|
 | `/run` | — | Match your buylist against live ManaPool prices and show results |
-| `/optimize` | `margin_pct`, `target_cart_usd`, `max_cart_usd`, `max_iterations`, `arb_riders`, `exclude_preorder`, `force_cards` | Run the cart optimizer; returns the best-value seller combination |
-| `/arbitrage` | `min_discount_pct`, `min_quantity`, `target_cart_usd`, `max_cart_usd`, `max_iterations` | Find ManaPool listings trading below TCGPlayer market value |
+| `/optimize` | `margin_pct`, `target_cart_usd`, `max_cart_usd`, `arb_riders`, `exclude_preorder`, `force_cards` | Run the cart optimizer; returns the best-value seller combination |
+| `/arbitrage` | `min_discount_pct`, `min_quantity`, `target_cart_usd`, `max_cart_usd` | Find ManaPool listings trading below TCGPlayer market value |
 
 #### Buylist management
 

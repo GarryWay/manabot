@@ -12,6 +12,7 @@ import gzip
 import io
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -75,6 +76,27 @@ class ManaPool409Error(ManaPoolAPIError):
         self.unresolvable_names = unresolvable_names
 
 
+class ManaPoolQuotaExhausted(ManaPoolAPIError):
+    """The optimizer's longer rate-limit window (30 calls/hour) is used up.
+
+    Raised instead of sleeping until the window resets; callers stop exploring and
+    keep the best cart found so far. reset_in_s is ManaPool's estimate, when known.
+    """
+    def __init__(self, message: str, reset_in_s: float | None = None) -> None:
+        super().__init__(message)
+        self.reset_in_s = reset_in_s
+
+
+# "permin";r=3;t=20,"perhr";r=0;t=320 — remaining calls (r) and seconds until the
+# window resets (t), per window. Policy (2026-11-30): 3/minute and 30/hour.
+_RATELIMIT_RE = re.compile(r'"?([A-Za-z0-9_-]+)"?\s*;\s*r\s*=\s*(\d+)\s*;\s*t\s*=\s*(\d+)')
+
+
+def parse_ratelimit_header(value: str | None) -> dict[str, tuple[int, int]]:
+    """Parse a RateLimit header into {window: (remaining, reset_seconds)}."""
+    return {m.group(1): (int(m.group(2)), int(m.group(3))) for m in _RATELIMIT_RE.finditer(value or "")}
+
+
 class ManaPoolClient:
     BASE_URL = "https://manapool.com/api/v1"
 
@@ -85,6 +107,10 @@ class ManaPoolClient:
             _EMAIL_HEADER: email,
             _TOKEN_HEADER: token,
         })
+        # Optimizer rate-limit state from the last response: window -> (remaining,
+        # monotonic time the window resets). See _post_optimizer().
+        self._optimizer_limits: dict[str, tuple[int, float]] = {}
+        self.optimizer_calls_made = 0
 
     def get_singles_prices(self) -> list[PriceListing]:
         """Fetch all in-stock singles prices. Uses bulk export if configured."""
@@ -319,37 +345,79 @@ class ManaPoolClient:
                     result[sid] = entry
         return result
 
-    # ManaPool rate-limits /buyer/optimizer (HTTP 429 "Rate limit exceeded"; seen
-    # 2026-11-30 when Phase 2 fired 8 trials at once and every later call bounced).
-    # Back off and retry instead of treating a throttled trial as a rejected one.
+    # ManaPool rate-limits /buyer/optimizer: 3 calls/minute and 30/hour (RateLimit-Policy
+    # header, 2026-11-30). Short waits (the per-minute window) are slept through;
+    # anything longer means the hourly quota is spent, and we raise
+    # ManaPoolQuotaExhausted so the optimizer can stop with the best cart so far.
+    _OPTIMIZER_MAX_SLEEP_S = 90.0
     _OPTIMIZER_429_RETRIES = 6
     _OPTIMIZER_429_BASE_WAIT_S = 2.0
-    _OPTIMIZER_429_MAX_WAIT_S = 60.0
+
+    @property
+    def optimizer_quota_remaining(self) -> int | None:
+        """Fewest calls left in any optimizer rate-limit window, per the last response
+        (None before the first call or if ManaPool sent no RateLimit header)."""
+        if not self._optimizer_limits:
+            return None
+        now = time.monotonic()
+        live = [r for r, reset_at in self._optimizer_limits.values() if reset_at > now]
+        return min(live) if live else None
+
+    def _record_ratelimit(self, headers) -> None:
+        parsed = parse_ratelimit_header(headers.get("RateLimit") or headers.get("Ratelimit"))
+        if parsed:
+            now = time.monotonic()
+            self._optimizer_limits = {w: (r, now + t) for w, (r, t) in parsed.items()}
+
+    def _wait_for_optimizer_window(self) -> None:
+        """Before a call: sleep through a short exhausted window, or raise
+        ManaPoolQuotaExhausted if the exhausted window won't reset soon."""
+        now = time.monotonic()
+        waits = [reset_at - now for r, reset_at in self._optimizer_limits.values() if r <= 0 and reset_at > now]
+        if not waits:
+            return
+        wait = max(waits)
+        if wait > self._OPTIMIZER_MAX_SLEEP_S:
+            raise ManaPoolQuotaExhausted(
+                f"ManaPool optimizer quota used up; resets in {wait / 60:.0f} min", reset_in_s=wait,
+            )
+        log.info("Optimizer rate limit: waiting %.0fs for the next call", wait)
+        time.sleep(wait)
 
     def _post_optimizer(self, url: str, payload: dict) -> requests.Response:
-        """POST to the optimizer, retrying HTTP 429 with exponential backoff (or the
-        server's Retry-After). Raises requests.HTTPError for any other error status,
-        or for a 429 that persists after the last retry."""
+        """POST to the optimizer within its rate limits. Retries a 429 caused by the
+        per-minute window; raises ManaPoolQuotaExhausted when the hourly one is spent,
+        and requests.HTTPError for any other error status."""
         for attempt in range(self._OPTIMIZER_429_RETRIES + 1):
+            self._wait_for_optimizer_window()
             resp = self._session.post(
                 url, json=payload, stream=True, timeout=120,
                 headers={"Accept": "application/x-ndjson"},
             )
-            if resp.status_code != 429 or attempt == self._OPTIMIZER_429_RETRIES:
+            self._record_ratelimit(resp.headers)
+            if resp.status_code != 429:
+                self.optimizer_calls_made += 1
                 resp.raise_for_status()
                 return resp
-            wait = self._OPTIMIZER_429_BASE_WAIT_S * (2 ** attempt)
-            retry_after = resp.headers.get("Retry-After")
-            if retry_after:
-                try:
-                    wait = float(retry_after)
-                except ValueError:
-                    pass
-            wait = min(wait, self._OPTIMIZER_429_MAX_WAIT_S)
             resp.close()
+            retry_after: float | None = None
+            try:
+                retry_after = float(resp.headers.get("Retry-After", ""))
+            except ValueError:
+                pass
+            if retry_after is not None and retry_after > self._OPTIMIZER_MAX_SLEEP_S:
+                raise ManaPoolQuotaExhausted(
+                    f"ManaPool optimizer quota used up; resets in {retry_after / 60:.0f} min",
+                    reset_in_s=retry_after,
+                )
+            if attempt == self._OPTIMIZER_429_RETRIES:
+                resp.raise_for_status()
+            if self._optimizer_limits:
+                continue  # the window wait at the top of the loop handles it
+            wait = retry_after if retry_after is not None else self._OPTIMIZER_429_BASE_WAIT_S * (2 ** attempt)
             log.info("Optimizer rate-limited (429); retrying in %.0fs (attempt %d/%d)",
                      wait, attempt + 1, self._OPTIMIZER_429_RETRIES)
-            time.sleep(wait)
+            time.sleep(min(wait, self._OPTIMIZER_MAX_SLEEP_S))
         raise AssertionError("unreachable")
 
     def run_optimizer(

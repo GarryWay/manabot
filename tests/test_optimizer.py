@@ -11,23 +11,18 @@ import responses as resp_mock
 from manabot.api.manapool import ManaPool409Error, ManaPoolAPIError, ManaPoolClient
 from manabot.models import BuyListItem, CartRequestItem, CartResult, Condition, Finish, MatchResult, MatchStatus, PriceListing
 from manabot.optimizer import (
-    _bisect_batch_removal,
+    _attach_actual_costs,
     _build_optimizer_payload,
     _acceptable_conditions,
-    _chunk,
-    _free_riders,
-    _group_by_seller,
     _is_better,
     _resolve_card_ids,
     _select_within_budget,
-    _try_batch,
     build_request_items,
     OFF_LIST_TAG,
     find_best_cart,
     parse_forced_cards,
     resolve_forced_cards,
     split_forced_value,
-    try_add_items,
 )
 
 MANAPOOL_BASE = "https://manapool.com/api/v1"
@@ -649,190 +644,6 @@ def test_find_best_cart_no_matched_results_returns_none(mp_client):
     assert find_best_cart([result], mp_client) is None
 
 
-@resp_mock.activate
-def test_find_best_cart_removes_item_when_net_improves(mp_client):
-    """Over-budget item is removed when doing so improves net value."""
-    _mock_card_ids()
-    # Baseline (2 items): net worse because over-budget item adds cost with no shipping benefit
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=500, shipping_cents=300, fee_cents=50),
-        content_type="application/x-ndjson",
-    )
-    # Trial (1 item, Bolt only): cheaper shipping → net improves
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=200, shipping_cents=100, fee_cents=20),
-        content_type="application/x-ndjson",
-    )
-
-    # Lightning Bolt: $1.50, max $2.00, margin +$0.50 × 4 = +$2.00 budget contribution
-    good = _matched(_item(name="Lightning Bolt", max_price=2.00, qty=4), _listing(price=1.50))
-
-    # Dark Ritual: $1.50, max $1.20, within 30% threshold but negative margin
-    over_item = BuyListItem(
-        card_name="Dark Ritual", target_quantity=2,
-        max_price_usd=1.20, min_condition=Condition.NM,
-    )
-    over_listing = _listing(name="Dark Ritual", set_code="ICE", price=1.50, qty=2)
-    over = MatchResult(
-        buy_list_item=over_item, listings=[over_listing],
-        best_price=1.50, status=MatchStatus.MATCHED,
-    )
-
-    cart = find_best_cart([good, over], mp_client, over_budget_pct=30.0, max_iterations=3)
-    assert cart is not None
-    assert len(cart.items) == 1
-    assert cart.items[0].buy_list_item.card_name == "Lightning Bolt"
-
-
-@resp_mock.activate
-def test_find_best_cart_keeps_item_when_shipping_consolidation_wins(mp_client):
-    """Over-budget item is kept when removing it (alone or together with the other
-    candidate) worsens net value (shipping consolidation). Uses a name-keyed callback
-    mock rather than a FIFO response queue, since Phase 2 may probe both removals
-    concurrently instead of in a fixed order."""
-    _mock_card_ids()
-
-    def _scorer(names: list[str]) -> tuple[int, int, int]:
-        has_bolt = "Lightning Bolt" in names
-        has_ritual = "Dark Ritual" in names
-        if has_bolt and has_ritual:
-            # Baseline: value_budget = 2.00×4 + 1.20×2 = $10.40; total $6.50; net $3.90
-            return 500, 100, 50
-        if has_bolt:  # Dark Ritual removed — shipping skyrockets, net worsens
-            return 400, 400, 40
-        if has_ritual:  # Lightning Bolt removed — much worse, net worsens further
-            return 150, 200, 10
-        return 0, 0, 0  # both removed (shouldn't be reachable — nothing left to sell)
-
-    _mock_optimizer_by_names(_scorer)
-
-    good = _matched(_item(name="Lightning Bolt", max_price=2.00, qty=4), _listing(price=1.50))
-
-    over_item = BuyListItem(
-        card_name="Dark Ritual", target_quantity=2,
-        max_price_usd=1.20, min_condition=Condition.NM,
-    )
-    over_listing = _listing(name="Dark Ritual", set_code="ICE", price=1.50, qty=2)
-    over = MatchResult(
-        buy_list_item=over_item, listings=[over_listing],
-        best_price=1.50, status=MatchStatus.MATCHED,
-    )
-
-    cart = find_best_cart([good, over], mp_client, over_budget_pct=30.0, max_iterations=3)
-    assert cart is not None
-    # Both items kept; baseline had better net value than removing either item
-    assert len(cart.items) == 2
-    names = {x.buy_list_item.card_name for x in cart.items}
-    assert "Lightning Bolt" in names
-    assert "Dark Ritual" in names
-
-
-@resp_mock.activate
-def test_find_best_cart_survives_phase2_trial_returning_no_valid_cart(mp_client):
-    """A single failed removal trial (e.g. ManaPool's "no valid cart" response for that
-    combination) must not crash the whole run -- it's treated like a rejected trial."""
-    _mock_card_ids()
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=500, shipping_cents=100, fee_cents=50),
-        content_type="application/x-ndjson",
-    )
-    # Trial (without Dark Ritual) fails outright — stats line only, no cart line.
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=json.dumps({"stats": {"response_time": 1}}) + "\n",
-        content_type="application/x-ndjson",
-    )
-
-    good = _matched(_item(name="Lightning Bolt", max_price=2.00, qty=4), _listing(price=1.50))
-    over_item = BuyListItem(
-        card_name="Dark Ritual", target_quantity=2,
-        max_price_usd=1.20, min_condition=Condition.NM,
-    )
-    over_listing = _listing(name="Dark Ritual", set_code="ICE", price=1.50, qty=2)
-    over = MatchResult(
-        buy_list_item=over_item, listings=[over_listing],
-        best_price=1.50, status=MatchStatus.MATCHED,
-    )
-
-    cart = find_best_cart([good, over], mp_client, over_budget_pct=30.0, max_iterations=1)
-    assert cart is not None
-    # The failed trial is treated as "keep it" — baseline cart (both items) survives.
-    assert len(cart.items) == 2
-
-
-@resp_mock.activate
-def test_find_best_cart_phase2_not_bounded_by_max_iterations(mp_client):
-    """Phase 2 batches its removals (_bisect_batch_removal) instead of looping once per
-    candidate, so it isn't limited by max_iterations the way the old one-at-a-time
-    algorithm was. Five negative-margin candidates, max_iterations=1 -- the old algorithm
-    could only ever have tried one of them; the batched version still removes all five,
-    each validated standalone in parallel (not swept up in one blind batch call) plus
-    one merge-validate call, well under 5 sequential one-at-a-time trials."""
-    _mock_card_ids()
-
-    def _scorer(names: list[str]) -> tuple[int, int, int]:
-        # $1.00/ea flat, regardless of which subset remains — removing any negative-margin
-        # candidate always helps (value_budget drops less than cost does per removed item,
-        # since each costs more than its own $0.50 max_price).
-        return len(names) * 100, 0, 0
-
-    _mock_optimizer_by_names(_scorer)
-
-    good = _matched(_item(name="Good", max_price=5.00, qty=1), _listing(name="Good", price=1.00))
-    bad_results = []
-    for i in range(5):
-        name = f"Bad{i}"
-        item = _item(name=name, max_price=0.50, qty=1)
-        bad_results.append(_matched(item, _listing(name=name, price=1.00)))
-
-    cart = find_best_cart([good, *bad_results], mp_client, over_budget_pct=100.0, max_iterations=1)
-
-    assert cart is not None
-    assert len(cart.items) == 1
-    assert cart.items[0].buy_list_item.card_name == "Good"
-    # baseline (1) + Phase 2a: 5 standalone probes (one per Bad item, in parallel) +
-    # 1 merge-validate call = 7 total, despite max_iterations=1 -- the old per-item
-    # loop would have needed 6+ sequential calls just for the 5 Bad items alone.
-    post_calls = [c for c in resp_mock.calls if c.request.method == "POST"]
-    assert len(post_calls) == 7
-
-
-@resp_mock.activate
-def test_find_best_cart_max_parallel_controls_group_size(mp_client):
-    """max_parallel is a real, tunable knob on find_best_cart -- max_parallel=1 forces
-    every Phase 2 candidate into a single group (no per-item parallelism at all),
-    verifying it actually threads through to _bisect_batch_removal rather than being
-    silently ignored."""
-    _mock_card_ids()
-
-    def _scorer(names: list[str]) -> tuple[int, int, int]:
-        return len(names) * 100, 0, 0
-
-    _mock_optimizer_by_names(_scorer)
-
-    good = _matched(_item(name="Good", max_price=5.00, qty=1), _listing(name="Good", price=1.00))
-    bad_results = []
-    for i in range(5):
-        name = f"Bad{i}"
-        item = _item(name=name, max_price=0.50, qty=1)
-        bad_results.append(_matched(item, _listing(name=name, price=1.00)))
-
-    cart = find_best_cart(
-        [good, *bad_results], mp_client, over_budget_pct=100.0, max_iterations=1, max_parallel=1,
-    )
-
-    assert cart is not None
-    assert len(cart.items) == 1
-    assert cart.items[0].buy_list_item.card_name == "Good"
-    # With max_parallel=1, all 5 Bad candidates form one group: 1 probe call (removing
-    # all 5 at once) + 1 merge-validate call = 2 Phase 2a calls, not 5 standalone probes.
-    post_calls = [c for c in resp_mock.calls if c.request.method == "POST"]
-    assert len(post_calls) == 1 + 2  # baseline + 2
-
-
 # ---------------------------------------------------------------------------
 # optimize CLI command (integration-level)
 # ---------------------------------------------------------------------------
@@ -1008,65 +819,6 @@ def test_find_best_cart_returns_none_when_nothing_fits_budget(mp_client):
     assert find_best_cart([dual], mp_client, max_cart_usd=5.00) is None
 
 
-@resp_mock.activate
-def test_find_best_cart_trims_when_shipping_pushes_over_cap(mp_client):
-    """When shipping pushes the optimizer total over the cap, the worst item is removed."""
-    _mock_card_ids()
-    # effective_cap = $8.00 * 0.80 = $6.40
-    # Bolt: $3.00 * 2 = $6.00 ≤ $6.40 → selected.
-    # Ritual: $0.10 * 2 = $0.20 → $6.20 ≤ $6.40 → selected.
-    # Both items pass greedy selection, but optimizer total $9.00 exceeds cap.
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=870, shipping_cents=30, fee_cents=0),  # $9.00 total
-        content_type="application/x-ndjson",
-    )
-    # After removing Ritual (lower total margin), optimizer returns $7.00 (within cap)
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=680, shipping_cents=20, fee_cents=0),  # $7.00 total
-        content_type="application/x-ndjson",
-    )
-
-    bolt = _matched(_item(name="Lightning Bolt", max_price=5.00, qty=2), _listing(price=3.00))
-    ritual = _matched(
-        _item(name="Dark Ritual", max_price=1.00, qty=2),
-        _listing(name="Dark Ritual", set_code="ICE", price=0.10, qty=2),
-    )
-
-    cart = find_best_cart([bolt, ritual], mp_client, max_cart_usd=8.00, max_iterations=3)
-    assert cart is not None
-    assert cart.total_usd == pytest.approx(7.00)
-    assert cart.total_usd <= 8.00
-
-
-@resp_mock.activate
-def test_find_best_cart_survives_phase1_trial_returning_no_valid_cart(mp_client):
-    """A failed Phase 1 (budget enforcement) trial must not crash the run -- the seller
-    gets locked and find_best_cart still returns the best cart found so far."""
-    _mock_card_ids()
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=870, shipping_cents=30, fee_cents=0),  # $9.00 total
-        content_type="application/x-ndjson",
-    )
-    # Removal trial fails outright — stats line only, no cart line.
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=json.dumps({"stats": {"response_time": 1}}) + "\n",
-        content_type="application/x-ndjson",
-    )
-
-    bolt = _matched(_item(name="Lightning Bolt", max_price=5.00, qty=2), _listing(price=3.00))
-    ritual = _matched(
-        _item(name="Dark Ritual", max_price=1.00, qty=2),
-        _listing(name="Dark Ritual", set_code="ICE", price=0.10, qty=2),
-    )
-
-    cart = find_best_cart([bolt, ritual], mp_client, max_cart_usd=8.00, max_iterations=3)
-    # Falls back to the over-budget baseline rather than crashing.
-    assert cart is not None
-    assert cart.total_usd == pytest.approx(9.00)
 
 
 # ---------------------------------------------------------------------------
@@ -1106,7 +858,8 @@ def test_find_best_cart_retries_after_409(mp_client):
     assert cart is not None
     assert len(cart.items) == 1
     assert cart.items[0].buy_list_item.card_name == "Lightning Bolt"
-    assert len(resp_mock.calls) == 2  # retried once
+    optimizer_calls = [c for c in resp_mock.calls if c.request.url.endswith("/buyer/optimizer")]
+    assert len(optimizer_calls) == 2  # retried once
 
 
 @resp_mock.activate
@@ -1180,114 +933,10 @@ def _cart_result(
 # try_add_items
 # ---------------------------------------------------------------------------
 
-@resp_mock.activate
-def test_try_add_items_adds_beneficial_item(mp_client):
-    """A candidate that improves net value and stays within budget is added."""
-    # existing: max_price=$10, est=$8 → margin $2. value_budget=$10, total=$8.50, net=$1.50
-    existing = _cart_item("Lightning Bolt", est_price=8.00, margin=2.00, set_code="M10")
-    current = _cart_result([existing], total_usd=8.50, net_value_usd=1.50)
-
-    # candidate: max_price=$3, est=$2 → margin $1
-    candidate = _cart_item("Counterspell", est_price=2.00, margin=1.00, set_code="7ED")
-
-    # After adding: value_budget = $10 + $3 = $13. Optimizer returns $11.00.
-    # trial.net_value_usd = 13 - 11 = $2.00 > current $1.50 → improvement ✓
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=900, shipping_cents=200, fee_cents=0),  # $11.00
-        content_type="application/x-ndjson",
-    )
-
-    result = try_add_items(current, [candidate], mp_client, max_cart_usd=20.00)
-    assert result.net_value_usd > current.net_value_usd
-    assert result.total_usd <= 20.00
-
-
-@resp_mock.activate
-def test_try_add_items_skips_over_budget(mp_client):
-    """A candidate is skipped when adding it would push the total over max_cart_usd."""
-    existing = _cart_item("Lightning Bolt", est_price=1.50, margin=0.50, set_code="M10")
-    current = _cart_result([existing], total_usd=9.50, net_value_usd=2.00)
-
-    candidate = _cart_item("Counterspell", est_price=0.80, margin=1.20, set_code="7ED")
-
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=1000, shipping_cents=200, fee_cents=0),  # $12.00
-        content_type="application/x-ndjson",
-    )
-
-    result = try_add_items(current, [candidate], mp_client, max_cart_usd=10.00)
-    assert result is current  # unchanged
-    assert len(result.items) == 1
-
-
-@resp_mock.activate
-def test_try_add_items_skips_no_improvement(mp_client):
-    """A candidate is skipped when it does not improve net value (extra shipping eats margin)."""
-    existing = _cart_item("Lightning Bolt", est_price=1.50, margin=0.50, set_code="M10")
-    current = _cart_result([existing], total_usd=8.50, net_value_usd=2.00)
-
-    candidate = _cart_item("Counterspell", est_price=0.80, margin=0.20, set_code="7ED")
-
-    # Optimizer returns worse net (e.g. new seller adds $1.50 shipping)
-    resp_mock.add(
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=950, shipping_cents=300, fee_cents=50),  # $13.00 total
-        content_type="application/x-ndjson",
-    )
-
-    result = try_add_items(current, [candidate], mp_client)
-    # net_value on trial = value_budget_usd - 13.00
-    # value_budget_usd = (1.50+0.50)*4 + (0.80+0.20)*1 = 8+1 = 9 -> net = 9 - 13 = -4
-    # current net = 2.00, so trial is worse -> skipped
-    assert result is current
-
-
-def test_try_add_items_returns_current_when_no_candidates(mp_client):
-    """Returns current unchanged when candidates list is empty."""
-    existing = _cart_item("Lightning Bolt", est_price=1.50, margin=0.50, set_code="M10")
-    current = _cart_result([existing], total_usd=8.50, net_value_usd=2.00)
-    assert try_add_items(current, [], mp_client) is current
-
 
 # ---------------------------------------------------------------------------
 # _group_by_seller
 # ---------------------------------------------------------------------------
-
-def test_group_by_seller_groups_same_seller():
-    a = _cart_item("Card A", est_price=1.00, margin=0.50)
-    a.seller_id = "seller_x"
-    b = _cart_item("Card B", est_price=2.00, margin=1.00)
-    b.seller_id = "seller_x"
-    c = _cart_item("Card C", est_price=1.50, margin=2.00)
-    c.seller_id = "seller_y"
-
-    groups = _group_by_seller([a, b, c])
-    assert len(groups) == 2
-    seller_map = {k: [x.buy_list_item.card_name for x in v] for k, v in groups}
-    assert set(seller_map["seller_x"]) == {"Card A", "Card B"}
-    assert seller_map["seller_y"] == ["Card C"]
-
-
-def test_group_by_seller_sorted_worst_first():
-    """Seller with lower total gross margin comes first."""
-    a = _cart_item("Card A", est_price=1.00, margin=0.10)
-    a.seller_id = "low_margin_seller"
-    b = _cart_item("Card B", est_price=1.00, margin=5.00)
-    b.seller_id = "high_margin_seller"
-
-    groups = _group_by_seller([a, b])
-    assert groups[0][0] == "low_margin_seller"
-    assert groups[1][0] == "high_margin_seller"
-
-
-def test_group_by_seller_unknown_seller_singleton():
-    """Items without seller_id each get their own singleton group."""
-    a = _cart_item("Card A", est_price=1.00, margin=0.50)  # seller_id=""
-    b = _cart_item("Card B", est_price=1.00, margin=0.50)  # seller_id=""
-    groups = _group_by_seller([a, b])
-    assert len(groups) == 2  # each item in its own group
 
 
 # ---------------------------------------------------------------------------
@@ -1324,11 +973,10 @@ def test_forced_card_included_despite_over_budget_pct_filter(mp_client):
 
 
 @resp_mock.activate
-def test_forced_card_not_removed_in_phase2_only_forced_item(mp_client):
-    """When the only item is forced, Phase 2 has no candidates and makes no removal trials."""
+def test_forced_card_not_removed_when_only_item(mp_client):
+    """When the only item is forced, there is nothing to prune: the baseline is the answer."""
     _mock_card_ids()
     # Counterspell is forced and is the only item.
-    # Phase 2 filters out forced items → candidates=[] → loop breaks immediately.
     resp_mock.add(
         resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
         body=_optimizer_ndjson(subtotal_cents=150, shipping_cents=100, fee_cents=0),
@@ -1344,11 +992,10 @@ def test_forced_card_not_removed_in_phase2_only_forced_item(mp_client):
     cart = find_best_cart(
         [counter], mp_client,
         max_cart_usd=10.00,
-        max_iterations=3,
         forced_card_names=frozenset({"Counterspell"}),
     )
     post_calls = [c for c in resp_mock.calls if c.request.method == "POST"]
-    assert len(post_calls) == 1  # baseline only — no Phase 2 trials
+    assert len(post_calls) == 1  # baseline only — no removal trials
     assert cart is not None
     assert cart.items[0].buy_list_item.card_name == "Counterspell"
 
@@ -1445,41 +1092,10 @@ def test_forced_quantity_overrides_buylist_target(mp_client):
 # _chunk
 # ---------------------------------------------------------------------------
 
-def test_chunk_splits_evenly():
-    assert _chunk([1, 2, 3, 4], 2) == [[1, 2], [3, 4]]
-
-
-def test_chunk_handles_remainder():
-    assert _chunk([1, 2, 3, 4, 5], 2) == [[1, 2, 3], [4, 5]]
-
-
-def test_chunk_caps_at_item_count():
-    """Asking for more chunks than items just gives one item per chunk."""
-    assert _chunk([1, 2], 10) == [[1], [2]]
-
-
-def test_chunk_empty_input():
-    assert _chunk([], 4) == []
-
 
 # ---------------------------------------------------------------------------
 # _try_batch
 # ---------------------------------------------------------------------------
-
-def test_try_batch_returns_none_when_removing_everything():
-    ci = _cart_item("Lightning Bolt", est_price=1.00, margin=1.00)
-    client = MagicMock()
-    assert _try_batch([ci], [ci], client, {"model": "lowest_price", "destination": "US"}) is None
-    client.run_optimizer.assert_not_called()
-
-
-def test_try_batch_returns_none_on_api_error():
-    ci_keep = _cart_item("Lightning Bolt", est_price=1.00, margin=1.00)
-    ci_remove = _cart_item("Dark Ritual", est_price=1.00, margin=1.00)
-    client = MagicMock()
-    client.run_optimizer.side_effect = ManaPoolAPIError("boom")
-    result = _try_batch([ci_remove], [ci_keep, ci_remove], client, {"model": "lowest_price", "destination": "US"})
-    assert result is None
 
 
 # ---------------------------------------------------------------------------
@@ -1524,130 +1140,6 @@ def _net_value_accept(trial: CartResult, baseline: CartResult) -> bool:
 
 def _run_kwargs_for_fake():
     return {"model": "lowest_price", "destination": "US"}
-
-
-def test_bisect_batch_removal_no_candidates_is_a_noop():
-    ci = _cart_item("Lightning Bolt", est_price=1.00, margin=1.00)
-    baseline = _cart_result([ci], total_usd=1.00, net_value_usd=1.00)
-    client = MagicMock()
-    current, result, removed = _bisect_batch_removal(
-        [], [ci], baseline, client, {}, _net_value_accept,
-    )
-    assert current == [ci]
-    assert result is baseline
-    assert removed == []
-    client.run_optimizer.assert_not_called()
-
-
-def test_bisect_batch_removal_validates_each_group_before_merging():
-    """All candidates are unambiguously bad and removing them together improves net
-    value with no interaction effects -- resolves via one round of small-group probing
-    (each item checked standalone) plus one merge-validate call, deliberately never a
-    single blind whole-batch call (see _bisect_batch_removal's docstring: a large batch
-    passing in aggregate doesn't prove every item in it individually deserved removal)."""
-    good = _cart_item("Good Card", est_price=1.00, margin=4.00)  # max_price implied 5.00
-    bad1 = _cart_item("Bad One", est_price=2.00, margin=-1.00)   # max_price implied 1.00
-    bad2 = _cart_item("Bad Two", est_price=2.00, margin=-1.00)
-
-    client = _FakeOptimizerClient(base_prices={"Good Card": 1.00, "Bad One": 2.00, "Bad Two": 2.00})
-    baseline_raw = client.run_optimizer(_build_optimizer_payload([good, bad1, bad2]))
-    from manabot.optimizer import _score
-    baseline_result = _score([good, bad1, bad2], baseline_raw)
-    client.call_count = 0  # don't count the baseline call above against the assertion below
-
-    current, result, removed = _bisect_batch_removal(
-        [bad1, bad2], [good, bad1, bad2], baseline_result, client, _run_kwargs_for_fake(), _net_value_accept,
-    )
-
-    # 2 standalone probes (Bad One alone, Bad Two alone) + 1 merge-validate call.
-    assert client.call_count == 3
-    assert {x.buy_list_item.card_name for x in removed} == {"Bad One", "Bad Two"}
-    assert [x.buy_list_item.card_name for x in current] == ["Good Card"]
-    assert result.net_value_usd > baseline_result.net_value_usd
-
-
-def test_bisect_batch_removal_isolates_shipping_consolidation_item():
-    """Whole-batch removal fails because one candidate (C4) is quietly earning
-    shipping-consolidation credit. Parallel probing should find that C1-C3 are safe to
-    remove together, validate that combination in one merge call, then correctly keep
-    C4 despite its own negative margin -- matching what the old sequential algorithm
-    would conclude, just via batched/parallel calls instead of one-at-a-time."""
-    good = _cart_item("Good Card", est_price=1.00, margin=4.00)  # max_price 5.00
-    c1 = _cart_item("C1", est_price=2.00, margin=-1.00)          # max_price 1.00
-    c2 = _cart_item("C2", est_price=2.00, margin=-1.00)
-    c3 = _cart_item("C3", est_price=2.00, margin=-1.00)
-    c4 = _cart_item("C4", est_price=1.50, margin=-0.50)          # max_price 1.00
-
-    client = _FakeOptimizerClient(
-        base_prices={"Good Card": 1.00, "C1": 2.00, "C2": 2.00, "C3": 2.00, "C4": 1.50},
-        penalty_if_absent={"C4": 5.00},
-    )
-    baseline_raw = client.run_optimizer(_build_optimizer_payload([good, c1, c2, c3, c4]))
-    from manabot.optimizer import _score
-    baseline_result = _score([good, c1, c2, c3, c4], baseline_raw)
-    client.call_count = 0
-
-    current, result, removed = _bisect_batch_removal(
-        [c1, c2, c3, c4], [good, c1, c2, c3, c4], baseline_result,
-        client, _run_kwargs_for_fake(), _net_value_accept,
-    )
-
-    removed_names = {x.buy_list_item.card_name for x in removed}
-    current_names = {x.buy_list_item.card_name for x in current}
-    assert removed_names == {"C1", "C2", "C3"}
-    assert current_names == {"Good Card", "C4"}
-    assert result.net_value_usd > baseline_result.net_value_usd
-    # Sanity: this took meaningfully fewer calls than one-per-candidate would for a
-    # bigger cart, and used more than one thread (the parallel probe actually ran
-    # concurrently, not silently degraded to sequential).
-    assert client.call_count <= 7
-    assert len(client.thread_ids) > 1
-
-
-def test_bisect_batch_removal_all_candidates_stay_when_nothing_helps():
-    """If removing anything (alone or together) makes things worse, everything is kept
-    and nothing is reported as removed."""
-    good = _cart_item("Good Card", est_price=1.00, margin=4.00)
-    c1 = _cart_item("C1", est_price=1.00, margin=4.00)  # actually fine, "candidate" only nominally
-
-    # Any removal increases total (bad) -- simulate via a heavy shared penalty that
-    # applies whenever either item is missing.
-    client = _FakeOptimizerClient(
-        base_prices={"Good Card": 1.00, "C1": 1.00},
-        penalty_if_absent={"Good Card": 10.0, "C1": 10.0},
-    )
-    baseline_raw = client.run_optimizer(_build_optimizer_payload([good, c1]))
-    from manabot.optimizer import _score
-    baseline_result = _score([good, c1], baseline_raw)
-    client.call_count = 0
-
-    current, result, removed = _bisect_batch_removal(
-        [c1], [good, c1], baseline_result, client, _run_kwargs_for_fake(), _net_value_accept,
-    )
-    assert removed == []
-    assert {x.buy_list_item.card_name for x in current} == {"Good Card", "C1"}
-
-
-def test_bisect_batch_removal_treats_api_failure_as_rejection():
-    good = _cart_item("Good Card", est_price=1.00, margin=4.00)
-    flaky = _cart_item("Flaky Card", est_price=2.00, margin=-1.00)
-
-    client = _FakeOptimizerClient(base_prices={"Good Card": 1.00, "Flaky Card": 2.00})
-
-    # Make the only possible trial (removing Flaky) always fail, simulating a
-    # ManaPoolAPIError on that specific combination.
-    def _always_fail(cart, **kwargs):
-        raise ManaPoolAPIError("simulated failure")
-
-    client.run_optimizer = _always_fail
-    baseline = _cart_result([good, flaky], total_usd=3.00, net_value_usd=2.00)
-
-    current, result, removed = _bisect_batch_removal(
-        [flaky], [good, flaky], baseline, client, _run_kwargs_for_fake(), _net_value_accept,
-    )
-    # The only trial possible (removing Flaky) always fails -> treated as rejected, kept.
-    assert removed == []
-    assert {x.buy_list_item.card_name for x in current} == {"Good Card", "Flaky Card"}
 
 
 # ---------------------------------------------------------------------------
@@ -1744,33 +1236,6 @@ def test_split_forced_value_excludes_forced_cards_from_net_value():
     assert split_forced_value(cart, frozenset()) == (0.0, pytest.approx(-2.50))
 
 
-@resp_mock.activate
-def test_free_rider_phase_keeps_universes_beyond_exclusion(mp_client):
-    """Phase 3/4 re-optimizations must send the same UB exclusion as the baseline."""
-    _mock_card_ids()
-    for _ in range(6):
-        resp_mock.add(
-            resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-            body=_optimizer_ndjson(subtotal_cents=200, shipping_cents=100, fee_cents=0),
-            content_type="application/x-ndjson",
-        )
-    bolt_item = _item(name="Lightning Bolt", max_price=5.00, qty=1)
-    bolt_item.exclude_ub = True
-    bolt = _matched(bolt_item, _listing(scryfall_id="bolt", name="Lightning Bolt", price=1.00, qty=1))
-    ring = _matched(
-        _item(name="Sol Ring", max_price=5.00, qty=1),
-        _listing(scryfall_id="ring", name="Sol Ring", set_code="C21", price=1.00, qty=1),
-    )
-    # target_cart_usd fits one card, so the other overflows into the free-rider pool
-    # (same seller1 → Phase 3 candidate).
-    find_best_cart([bolt, ring], mp_client, max_cart_usd=20.00, target_cart_usd=1.50)
-
-    posts = [json.loads(c.request.body) for c in resp_mock.calls if c.request.method == "POST"]
-    assert len(posts) >= 2  # baseline + at least one free-rider trial
-    for body in posts:
-        assert body["filters"]["productFilters"]["singleFilters"]["excludeUniversesBeyond"] is True
-
-
 # ---------------------------------------------------------------------------
 # Free riders: any profitable listing from a seller already in the cart
 # ---------------------------------------------------------------------------
@@ -1779,72 +1244,6 @@ def _seller_listing(seller: str, price: float, set_code: str = "M10", name: str 
     l = _listing(name=name, set_code=set_code, price=price, qty=1)
     l.seller_id = seller
     return l
-
-
-def test_build_request_items_keeps_cheapest_profitable_listing_per_seller():
-    result = _matched(_item(max_price=2.00, qty=1), _seller_listing("a", 0.50))
-    result.listings = [
-        _seller_listing("a", 0.50),
-        _seller_listing("b", 1.20),
-        _seller_listing("b", 0.90),
-        _seller_listing("c", 2.00),   # at max price — no margin, not a free-rider option
-        _seller_listing("d", 2.50),
-    ]
-    [item] = build_request_items([result], over_budget_pct=50.0)
-    assert {s: l.price_usd for s, l in item.seller_listings.items()} == {"a": 0.50, "b": 0.90}
-
-    # margin_pct=10 (over_budget_pct=-10): listings must also be under $1.80
-    [item] = build_request_items([result], over_budget_pct=-10.0)
-    assert set(item.seller_listings) == {"a", "b"}
-
-
-def test_free_riders_rebase_onto_cart_sellers_listing():
-    result = _matched(_item(max_price=2.00, qty=1, allowed_sets=["M10", "M11"]), _seller_listing("cheap", 0.50))
-    result.listings = [_seller_listing("cheap", 0.50, "M10"), _seller_listing("cart", 1.25, "M11")]
-    [item] = build_request_items([result])
-    assert item.seller_id == "cheap"
-
-    [rider] = _free_riders([item], sellers={"cart"}, exclude_names=set())
-    assert rider.seller_id == "cart"
-    assert rider.estimated_price == pytest.approx(1.25)
-    assert rider.estimated_margin == pytest.approx(0.75)
-    assert rider.set_code == "M11"
-    assert item.seller_id == "cheap"  # pool item untouched
-
-    assert _free_riders([item], sellers={"other"}, exclude_names=set()) == []
-    assert _free_riders([item], sellers={"cart"}, exclude_names={"Lightning Bolt"}) == []
-
-
-@resp_mock.activate
-def test_phase3_tries_card_whose_cheapest_listing_is_from_another_seller(mp_client):
-    """A cart seller's profitable-but-not-cheapest listing still makes the card a free rider."""
-    _mock_card_ids()
-    resp_mock.add(  # baseline: Sol Ring only
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=100, shipping_cents=100, fee_cents=0),
-        content_type="application/x-ndjson",
-    )
-    resp_mock.add(  # free-rider trial: Sol Ring + Bolt, same shipping
-        resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer",
-        body=_optimizer_ndjson(subtotal_cents=225, shipping_cents=100, fee_cents=0),
-        content_type="application/x-ndjson",
-    )
-    ring = _matched(
-        _item(name="Sol Ring", max_price=5.00, qty=1),
-        _seller_listing("cart", 1.00, "C21", name="Sol Ring"),
-    )
-    bolt = _matched(_item(name="Lightning Bolt", max_price=3.00, qty=1), _seller_listing("elsewhere", 1.00))
-    bolt.listings = [_seller_listing("elsewhere", 1.00), _seller_listing("cart", 1.25)]
-
-    # target_cart_usd fits Sol Ring only (selected first: better margin ratio); Bolt overflows.
-    # Its cheapest seller isn't in the cart, so the old rule never tried it.
-    cart = find_best_cart(
-        [ring, bolt], mp_client, max_cart_usd=20.00, target_cart_usd=1.50, max_iterations=0,
-    )
-    names = {x.buy_list_item.card_name for x in cart.items}
-    assert names == {"Sol Ring", "Lightning Bolt"}
-    bolt_item = next(x for x in cart.items if x.buy_list_item.card_name == "Lightning Bolt")
-    assert bolt_item.seller_id == "cart"
 
 
 def test_build_optimizer_payload_sets_is_token_for_pinned_token():
@@ -1907,3 +1306,296 @@ def test_run_optimizer_gives_up_after_persistent_429(mp_client, monkeypatch):
     with pytest.raises(ManaPoolAPIError, match="429"):
         mp_client.run_optimizer(_OPT_CART)
     assert len(resp_mock.calls) == ManaPoolClient._OPTIMIZER_429_RETRIES + 1
+
+
+# ---------------------------------------------------------------------------
+# Call-budgeted search, against a simulated market (2026-11-30 redesign)
+# ---------------------------------------------------------------------------
+
+from urllib.parse import parse_qs, urlparse
+
+from manabot.api.manapool import ManaPoolQuotaExhausted
+
+
+class _Market:
+    """Simulated ManaPool. Each card has one seller and a unit price; every seller in
+    the cart adds ship_per_seller; fees are fee_rate × subtotal. Mocks POST
+    /buyer/optimizer (totals computed from the request, like the real optimizer would)
+    and GET /inventory/listings (each line's real price). quota=N makes the RateLimit
+    header report the hourly window spent after N calls, and a 429 beyond that."""
+
+    def __init__(self, cards, ship_per_seller=1.50, fee_rate=0.04, quota=None):
+        self.cards = cards  # name -> (seller, unit price)
+        self.ship_cents = round(ship_per_seller * 100)
+        self.fee_rate = fee_rate
+        self.quota = quota
+        self.requests: list[list[str]] = []
+        resp_mock.add_callback(resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer", callback=self._optimize)
+        resp_mock.add_callback(resp_mock.GET, f"{MANAPOOL_BASE}/inventory/listings", callback=self._listings)
+
+    @property
+    def calls(self) -> int:
+        return len(self.requests)
+
+    def _optimize(self, request):
+        if self.quota is not None and self.calls >= self.quota:
+            return (429, {"Retry-After": "320", "Content-Type": "application/json"},
+                    json.dumps({"status": 429, "message": "Rate limit exceeded"}))
+        payload = json.loads(request.body)
+        self.requests.append(sorted(e["name"] for e in payload["cart"]))
+        lines, sellers, subtotal = [], set(), 0
+        for e in payload["cart"]:
+            seller, price = self.cards[e["name"]]
+            qty = e["quantity_requested"]
+            lines.append({"inventory_id": f"inv-{e['name']}", "quantity_selected": qty})
+            subtotal += round(price * 100) * qty
+            sellers.add(seller)
+        shipping = self.ship_cents * len(sellers)
+        fees = round(subtotal * self.fee_rate)
+        cart = {"cart": lines, "totals": {
+            "subtotal_cents": subtotal, "shipping_cents": shipping, "buyer_fee_cents": fees,
+            "total_cents": subtotal + shipping + fees, "seller_count": len(sellers),
+        }}
+        headers = {"Content-Type": "application/x-ndjson"}
+        if self.quota is not None:
+            headers["RateLimit"] = f'"permin";r=2;t=20,"perhr";r={self.quota - self.calls};t=3000'
+        return (200, headers, json.dumps({"stats": {}}) + "\n" + json.dumps(cart) + "\n")
+
+    def _listings(self, request):
+        items = []
+        for inv in parse_qs(urlparse(request.url).query).get("id", []):
+            name = inv[len("inv-"):]
+            _, price = self.cards[name]
+            items.append({"id": inv, "price_cents": round(price * 100),
+                          "product": {"single": {"name": name, "scryfall_id": ""}}})
+        return (200, {"Content-Type": "application/json"}, json.dumps({"inventory_items": items}))
+
+
+def _names(cart) -> set[str]:
+    return {x.buy_list_item.card_name for x in cart.items}
+
+
+def _free_rider_market():
+    """A sells well above its price; B and C are worth $0.36 more than they cost. B
+    ships with A (free rider, worth keeping); C is alone with seller s2, whose $1.50
+    shipping it can't cover."""
+    market = _Market({"A": ("s1", 1.00), "B": ("s1", 1.00), "C": ("s2", 1.00)})
+    items = [
+        _cart_item("A", est_price=1.00, margin=5.00),
+        _cart_item("B", est_price=1.00, margin=0.40),
+        _cart_item("C", est_price=1.00, margin=0.40),
+    ]
+    return market, items
+
+
+@resp_mock.activate
+def test_search_stops_after_baseline_when_nothing_to_improve(mp_client):
+    market = _Market({"A": ("s1", 1.00)})
+    cart = find_best_cart([], mp_client, preselected=[_cart_item("A", est_price=1.00, margin=4.00)])
+    assert _names(cart) == {"A"}
+    assert market.calls == 1
+    assert cart.optimizer_calls == 1
+
+
+@resp_mock.activate
+def test_search_prunes_card_whose_real_price_exceeds_max(mp_client):
+    """B looked cheap in the pre-fetch, but the optimizer's line for it costs $3 against a
+    $2 max. The real line price (GET /inventory/listings) exposes it; one call drops it."""
+    market = _Market({"A": ("s1", 1.00), "B": ("s1", 3.00)})
+    cart = find_best_cart([], mp_client, preselected=[
+        _cart_item("A", est_price=1.00, margin=4.00),
+        _cart_item("B", est_price=1.00, margin=1.00),
+    ])
+    assert _names(cart) == {"A"}
+    assert market.calls == 2
+
+
+@resp_mock.activate
+def test_search_keeps_free_rider_and_drops_lone_marginal_card(mp_client):
+    market, items = _free_rider_market()
+    cart = find_best_cart([], mp_client, preselected=items)
+    assert _names(cart) == {"A", "B"}
+    # baseline, batch prune of B+C, batch re-add (rejected), B alone, C alone
+    assert market.calls == 5
+    assert cart.net_value_usd == pytest.approx(7.40 - (2.00 + 1.50 + 0.08))
+
+
+@resp_mock.activate
+def test_search_adds_expansion_batch_in_one_call(mp_client):
+    market = _Market({"A": ("s1", 1.00), "D": ("s1", 2.00), "E": ("s1", 2.00), "F": ("s2", 2.00)})
+    cart = find_best_cart(
+        [], mp_client,
+        preselected=[_cart_item("A", est_price=1.00, margin=4.00)],
+        expansion_pool=[_cart_item(n, est_price=2.00, margin=3.00) for n in ("D", "E", "F")],
+    )
+    assert _names(cart) == {"A", "D", "E", "F"}
+    assert market.requests[1] == ["A", "D", "E", "F"]  # all three added in one call
+    assert market.calls == 2
+
+
+@resp_mock.activate
+def test_search_addition_batch_respects_cap_headroom(mp_client):
+    """Only as many pool cards as fit under the cap go into the batch."""
+    market = _Market({"A": ("s1", 1.00), "D": ("s1", 2.00), "E": ("s1", 2.00), "F": ("s1", 2.00)})
+    cart = find_best_cart(
+        [], mp_client, max_cart_usd=8.25,
+        preselected=[_cart_item("A", est_price=1.00, margin=4.00)],
+        expansion_pool=[_cart_item(n, est_price=2.00, margin=3.00) for n in ("D", "E", "F")],
+    )
+    # Each pool card is budgeted at $2.08 + half a seller's shipping ($0.75): two fit
+    # the $5.71 headroom, the third doesn't, and isn't tried once the cart is near the cap.
+    assert market.requests[1] == ["A", "D", "E"]
+    assert cart.total_usd <= 8.25
+    assert market.calls == 2
+
+
+@resp_mock.activate
+def test_search_trims_over_cap_by_value_per_dollar(mp_client):
+    """Over the cap, the worst value-per-dollar card goes first (B: $0.38 over $3.12),
+    not the lowest-margin one (R: $0.90 on $0.10, which also rides free with A)."""
+    market = _Market({"A": ("s1", 5.00), "B": ("s2", 3.00), "R": ("s1", 0.10)})
+    cart = find_best_cart([], mp_client, max_cart_usd=9.50, preselected=[
+        _cart_item("A", est_price=5.00, margin=2.00),
+        _cart_item("B", est_price=3.00, margin=0.50),
+        _cart_item("R", est_price=0.10, margin=0.90),
+    ])
+    assert _names(cart) == {"A", "R"}
+    assert cart.total_usd <= 9.50
+    # baseline (over cap), trim B, then a rejected prune of R (it shares A's seller)
+    assert market.calls == 3
+
+
+@resp_mock.activate
+def test_search_never_prunes_forced_card(mp_client):
+    market = _Market({"A": ("s1", 1.00), "F": ("s1", 3.00)})
+    cart = find_best_cart(
+        [], mp_client,
+        preselected=[_cart_item("A", est_price=1.00, margin=4.00), _cart_item("F", est_price=1.00, margin=1.00)],
+        forced_card_names=frozenset({"F"}),
+    )
+    assert _names(cart) == {"A", "F"}
+    assert market.calls == 1
+
+
+@resp_mock.activate
+def test_search_respects_max_calls(mp_client):
+    market, items = _free_rider_market()
+    cart = find_best_cart([], mp_client, preselected=items, max_calls=3)
+    assert market.calls == 3
+    assert cart.optimizer_calls == 3
+    assert _names(cart) == {"A"}  # best so far: after the batch prune
+
+
+@resp_mock.activate
+def test_search_stops_when_hourly_quota_used_up(mp_client):
+    """Once ManaPool's RateLimit header says the hourly window is spent, the run stops
+    without another call and returns the best cart so far."""
+    market, items = _free_rider_market()
+    market.quota = 2
+    cart = find_best_cart([], mp_client, preselected=items)
+    assert market.calls == 2
+    assert cart.optimizer_calls == 2
+    assert _names(cart) == {"A"}
+
+
+@resp_mock.activate
+def test_find_best_cart_raises_when_quota_already_used(mp_client):
+    market = _Market({"A": ("s1", 1.00)}, quota=0)
+    with pytest.raises(ManaPoolQuotaExhausted):
+        find_best_cart([], mp_client, preselected=[_cart_item("A", est_price=1.00, margin=4.00)])
+    assert market.calls == 0
+
+
+
+@resp_mock.activate
+def test_search_swaps_weak_card_for_better_one_at_the_cap(mp_client):
+    """At the cap, G doesn't fit alongside A and B. A earns $0.24 on $4.16; swapping it
+    for G ($3.84 on the same money) is one call. The earlier prune keeps A (dropping it
+    alone loses value), which must not stop the swap."""
+    market = _Market({"A": ("s1", 4.00), "B": ("s1", 1.00), "G": ("s1", 4.00)})
+    cart = find_best_cart(
+        [], mp_client, max_cart_usd=7.50,
+        preselected=[_cart_item("A", est_price=4.00, margin=0.40), _cart_item("B", est_price=1.00, margin=4.00)],
+        expansion_pool=[_cart_item("G", est_price=4.00, margin=4.00)],
+    )
+    assert _names(cart) == {"B", "G"}
+    assert market.requests[-1] == ["B", "G"]
+    assert market.calls == 3  # baseline, rejected prune of A, swap
+
+
+# --- _attach_actual_costs
+
+def _detail(inv_id, name, cents, scryfall_id=""):
+    return {"id": inv_id, "price_cents": cents,
+            "product": {"single": {"name": name, "scryfall_id": scryfall_id}}}
+
+
+def test_attach_actual_costs_matches_front_face_and_pinned_printing():
+    delver = _cart_item("Delver of Secrets", est_price=0.10, margin=1.00, qty=2)
+    pinned = _cart_item("Lightning Bolt", est_price=1.00, margin=1.00)
+    pinned.buy_list_item.scryfall_id = "sid-pinned"
+    unpinned = _cart_item("Lightning Bolt", est_price=1.00, margin=1.00)
+    result = _cart_result([delver, pinned, unpinned], total_usd=10.0, net_value_usd=0.0)
+    result.raw_cart = [
+        {"inventory_id": "i1", "quantity_selected": 2},
+        {"inventory_id": "i2", "quantity_selected": 1},
+        {"inventory_id": "i3", "quantity_selected": 1},
+    ]
+    client = MagicMock()
+    client.get_inventory_details.return_value = [
+        _detail("i1", "Delver of Secrets // Insectile Aberration", 50),
+        _detail("i2", "Lightning Bolt", 100, scryfall_id="sid-pinned"),
+        _detail("i3", "Lightning Bolt", 200, scryfall_id="sid-other"),
+    ]
+    _attach_actual_costs(result, client)
+    assert result.item_costs == {
+        id(delver): pytest.approx(1.00), id(pinned): pytest.approx(1.00), id(unpinned): pytest.approx(2.00),
+    }
+
+
+def test_attach_actual_costs_falls_back_when_lookup_fails():
+    item = _cart_item("A", est_price=1.00, margin=1.00)
+    result = _cart_result([item], total_usd=1.0, net_value_usd=1.0)
+    result.raw_cart = [{"inventory_id": "i1", "quantity_selected": 1}]
+    client = MagicMock()
+    client.get_inventory_details.side_effect = ManaPoolAPIError("boom")
+    _attach_actual_costs(result, client)
+    assert result.item_costs == {}
+
+
+# --- ManaPoolClient optimizer rate limiting
+
+def test_parse_ratelimit_header():
+    from manabot.api.manapool import parse_ratelimit_header
+    assert parse_ratelimit_header('"permin";r=3;t=20,"perhr";r=0;t=320') == {
+        "permin": (3, 20), "perhr": (0, 320),
+    }
+    assert parse_ratelimit_header(None) == {}
+
+
+@resp_mock.activate
+def test_run_optimizer_waits_out_per_minute_window(mp_client, monkeypatch):
+    waits = []
+    monkeypatch.setattr("manabot.api.manapool.time.sleep", waits.append)
+    url = f"{MANAPOOL_BASE}/buyer/optimizer"
+    for _ in range(2):
+        resp_mock.add(resp_mock.POST, url, body=_optimizer_ndjson(), content_type="application/x-ndjson",
+                      headers={"RateLimit": '"permin";r=0;t=15,"perhr";r=20;t=3000'})
+    mp_client.run_optimizer(_OPT_CART)
+    assert waits == []
+    mp_client.run_optimizer(_OPT_CART)
+    assert len(waits) == 1 and 14 < waits[0] <= 15
+    assert mp_client.optimizer_calls_made == 2
+
+
+@resp_mock.activate
+def test_run_optimizer_raises_quota_exhausted_instead_of_long_sleep(mp_client, monkeypatch):
+    waits = []
+    monkeypatch.setattr("manabot.api.manapool.time.sleep", waits.append)
+    resp_mock.add(resp_mock.POST, f"{MANAPOOL_BASE}/buyer/optimizer", json=_RATE_LIMITED, status=429,
+                  headers={"Retry-After": "320"})
+    with pytest.raises(ManaPoolQuotaExhausted) as exc:
+        mp_client.run_optimizer(_OPT_CART)
+    assert exc.value.reset_in_s == 320
+    assert waits == []
+    assert len(resp_mock.calls) == 1

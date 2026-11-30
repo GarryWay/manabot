@@ -118,7 +118,8 @@ class CartRequestItem:
     estimated_margin: float  # max_price - estimated_price (positive = under budget)
     condition_ids: list[str]  # e.g. ["NM", "LP"] for min_condition=LP
     finish_ids: list[str]     # e.g. ["NF"] for nonfoil
-    seller_id: str = ""     # seller from the pre-fetch scan (proxy for optimizer's choice)
+    seller_id: str = ""     # seller of the cheapest pre-fetched listing; empty for /prices/singles
+                             # data, which has no seller (the optimizer never says who it picked either)
     scryfall_id: str = ""    # from the chosen listing; lookup key for card_id resolution (identifies
                              # the card, not a pinned printing — see card_id below)
     card_id: str = ""       # ManaPool's own catalog id for this card (GET /products/singles), resolved
@@ -129,9 +130,6 @@ class CartRequestItem:
     collector_number: str = ""  # set only for buy list rows pinned by scryfall_id: sent with set_code
                                  # instead of card_id, which pins the optimizer to that exact printing
     is_token: bool = False  # a pinned token row: the optimizer request must say is_token
-    seller_listings: dict[str, "PriceListing"] = field(default_factory=dict)
-                                 # cheapest listing per seller priced below max_price (and any
-                                 # margin_pct requirement) — the sellers this card can free-ride with
 
 
 @dataclass
@@ -145,6 +143,11 @@ class CartResult:
     total_usd: float
     value_budget_usd: float  # Σ(max_price_i × qty_i) for items in this cart
     net_value_usd: float     # value_budget - total_usd
+    seller_count: int = 0    # sellers in the cart, from the optimizer's totals (0 = not reported)
+    item_costs: dict[int, float] = field(default_factory=dict, repr=False)
+                             # id(CartRequestItem) -> actual Σ price × qty of its cart lines, from
+                             # GET /inventory/listings; missing when that lookup failed or the
+                             # line couldn't be attributed (callers fall back to estimated_price)
 
     @property
     def is_profitable(self) -> bool:

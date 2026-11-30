@@ -282,8 +282,6 @@ def coalesce_buylist_cmd(ctx: click.Context, buylist_path_override: Path | None,
 @click.option("--target-cart-usd", default=None, type=float,
               help="Target spend before shipping/fees (leaves room for free-rider expansion). "
                    "Defaults to 80% of --max-cart-usd.")
-@click.option("--max-iterations", type=int, default=None,
-              help="Max optimizer removal trials (default 5).")
 @click.option("--destination", default=None, help="Shipping destination: US or CA (default US).")
 @click.option("--dry-run", "-n", is_flag=True,
               help="Print optimizer payload; do not call the optimizer API.")
@@ -311,7 +309,6 @@ def optimize(
     margin_pct: float | None,
     max_cart_usd: float | None,
     target_cart_usd: float | None,
-    max_iterations: int | None,
     destination: str | None,
     dry_run: bool,
     submit_cart: bool,
@@ -357,7 +354,6 @@ def optimize(
     effective_over_budget = (-margin_pct) if margin_pct is not None else config.optimizer_over_budget_pct
     effective_max_cart = max_cart_usd if max_cart_usd is not None else config.optimizer_max_cart_usd
     effective_target = target_cart_usd if target_cart_usd is not None else config.optimizer_target_cart_usd
-    effective_max_iter = max_iterations if max_iterations is not None else config.optimizer_max_iterations
     effective_dest = destination or config.optimizer_destination
 
     scryfall_client = ScryfallClient()
@@ -435,7 +431,7 @@ def optimize(
         ))
         return
 
-    click.echo(f"\nRunning optimizer (up to {effective_max_iter} iteration(s))...")
+    click.echo(f"\nRunning optimizer (up to {opt.OPTIMIZER_CALLS_PER_RUN} calls; ManaPool allows 30/hour)...")
 
     arb_expansion: list | None = None
     if arb_riders:
@@ -468,7 +464,6 @@ def optimize(
             over_budget_pct=effective_over_budget,
             target_cart_usd=effective_target,
             max_cart_usd=effective_max_cart,
-            max_iterations=effective_max_iter,
             destination_country=effective_dest,
             scryfall=scryfall_bulk if scryfall_bulk.available else None,
             exclude_preorder=exclude_preorder,
@@ -509,6 +504,7 @@ def optimize(
     click.echo(f"  Total    : ${cart.total_usd:.2f}")
     click.echo(f"  Budget   : ${cart.value_budget_usd:.2f}")
     click.echo(f"  Net value: ${cart.net_value_usd:+.2f}")
+    click.echo(f"  Optimizer calls used: {cart.optimizer_calls}")
     forced_cost, net_value = opt.split_forced_value(cart, effective_forced or frozenset())
     if effective_forced:
         click.echo(f"  Forced cards (est.)     : ${forced_cost:.2f}")
@@ -589,8 +585,6 @@ def _submit_pending_order(cart, client, config, max_cart_usd, net_value_usd=None
               help="Hard spending cap on the resulting cart.")
 @click.option("--target-cart-usd", type=float, default=None,
               help="Initial build target before free-rider expansion. Defaults to 80%% of --max-cart-usd.")
-@click.option("--max-iterations", type=int, default=None,
-              help="Max optimizer removal trials (default 5).")
 @click.option("--destination", default=None, help="Shipping destination: US or CA.")
 @click.option("--submit-cart", is_flag=True,
               help="Create a pending order on ManaPool after optimizing.")
@@ -608,7 +602,6 @@ def arbitrage(
     min_market_price: float,
     max_cart_usd: float | None,
     target_cart_usd: float | None,
-    max_iterations: int | None,
     destination: str | None,
     submit_cart: bool,
     dry_run: bool,
@@ -636,7 +629,6 @@ def arbitrage(
         click.echo(f"Config error: {e}", err=True)
         sys.exit(1)
 
-    effective_max_iter = max_iterations if max_iterations is not None else config.optimizer_max_iterations
     effective_dest = destination or config.optimizer_destination
     effective_max_cart = max_cart_usd if max_cart_usd is not None else config.optimizer_max_cart_usd
     effective_target = target_cart_usd if target_cart_usd is not None else config.optimizer_target_cart_usd
@@ -757,6 +749,14 @@ def arbitrage(
         x.estimated_price * x.buy_list_item.target_quantity for x in prebuilt
     )
 
+    # Candidates that didn't fit the first selection become the search's expansion pool.
+    selected_set = {id(c) for c in selected_candidates}
+    overflow = [c for c in affordable if id(c) not in selected_set]
+    overflow_items = (
+        opt.build_request_items(arb.candidates_to_match_results(overflow), over_budget_pct=0.0)
+        if overflow else []
+    )
+
     if dry_run:
         payload = opt._build_optimizer_payload(prebuilt)
         click.echo(
@@ -771,7 +771,7 @@ def arbitrage(
 
     click.echo(
         f"\nRunning optimizer on {len(prebuilt)} candidate(s) "
-        f"(est. ${total_estimated:.2f}, up to {effective_max_iter} iteration(s))..."
+        f"(est. ${total_estimated:.2f}, up to {opt.OPTIMIZER_CALLS_PER_RUN} optimizer calls)..."
     )
 
     try:
@@ -781,9 +781,9 @@ def arbitrage(
             over_budget_pct=0.0,
             target_cart_usd=effective_target,
             max_cart_usd=effective_max_cart,
-            max_iterations=effective_max_iter,
             destination_country=effective_dest,
             preselected=prebuilt,
+            expansion_pool=overflow_items,
         )
     except Exception as e:
         click.echo(f"Optimizer error: {e}", err=True)
@@ -792,31 +792,6 @@ def arbitrage(
     if cart is None:
         click.echo("Optimizer returned no result.")
         sys.exit(0)
-
-    # Phase 3: Free-rider fill — try adding overflow candidates from sellers already in
-    # the cart. Their shipping is already paid, so any positive-margin card from that
-    # seller improves net value at zero extra cost.
-    selected_set = {id(c) for c in selected_candidates}
-    overflow = [c for c in affordable if id(c) not in selected_set]
-    if overflow:
-        cart_seller_ids = {x.seller_id for x in cart.items if x.seller_id}
-        if cart_seller_ids:
-            overflow_results = arb.candidates_to_match_results(overflow)
-            overflow_items = opt.build_request_items(overflow_results, over_budget_pct=0.0)
-            free_riders = [x for x in overflow_items if x.seller_id in cart_seller_ids]
-            if free_riders:
-                free_riders = free_riders[:effective_max_iter]  # cap API calls
-                click.echo(
-                    f"\nFree-rider fill: checking {len(free_riders)} candidate(s) "
-                    f"from {len(cart_seller_ids)} existing seller(s)..."
-                )
-                cart = opt.try_add_items(
-                    cart,
-                    free_riders,
-                    client,
-                    max_cart_usd=effective_max_cart,
-                    destination_country=effective_dest,
-                )
 
     click.echo(f"\nOptimized arbitrage cart — {len(cart.items)} item(s):")
     for x in cart.items:
@@ -838,38 +813,12 @@ def arbitrage(
     click.echo(f"  Total    : ${cart.total_usd:.2f}")
     click.echo(f"  Market value of cart : ${cart.value_budget_usd:.2f}")
     click.echo(f"  Net value (resale)   : ${cart.net_value_usd:+.2f}")
+    click.echo(f"  Optimizer calls used : {cart.optimizer_calls}")
 
     if cart.net_value_usd <= 0:
         click.echo("\n  Warning: cart has no positive net value after costs.")
     else:
         click.echo(f"\n  Estimated profit margin: {cart.net_value_usd / cart.total_usd * 100:.1f}%")
-
-    # Per-seller breakdown — shows where the gross margin is concentrated and what the
-    # average shipping cost per seller package looks like.
-    seller_groups = opt._group_by_seller(cart.items)
-    named_groups = [(k, g) for k, g in seller_groups if not k.startswith("__solo_")]
-    if named_groups:
-        n_sellers = len(named_groups)
-        avg_ship = cart.shipping_usd / n_sellers if n_sellers else 0.0
-        click.echo(
-            f"\nPer-seller breakdown  ({n_sellers} seller(s), "
-            f"avg ${avg_ship:.2f} shipping/package):"
-        )
-        click.echo(
-            f"  {'Seller':<24s}  {'Items':>5s}  {'Cost':>7s}  {'Market':>7s}  {'Gross':>7s}"
-        )
-        click.echo(f"  {'-'*24}  {'-'*5}  {'-'*7}  {'-'*7}  {'-'*7}")
-        for key, items in seller_groups:
-            if key.startswith("__solo_"):
-                continue
-            cost = sum(x.estimated_price for x in items)
-            market = sum(x.buy_list_item.max_price_usd for x in items)
-            gross = market - cost
-            flag = "  ← low margin" if gross < avg_ship else ""
-            click.echo(
-                f"  {key[:24]:<24s}  {len(items):>5d}  ${cost:>6.2f}  ${market:>6.2f}"
-                f"  ${gross:>+6.2f}{flag}"
-            )
 
     if submit_cart:
         _submit_pending_order(cart, client, config, effective_max_cart)

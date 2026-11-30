@@ -8,39 +8,32 @@ Scoring
     value_budget  = Σ(buy_list_item.max_price_usd × target_quantity)
     net_value     = value_budget − optimizer_total_cost_usd
 
-    A cart is profitable when net_value > 0 (buying below collective valuation).
+Search
+------
+    ManaPool allows 30 optimizer calls per hour, and a call can take minutes, so each
+    call is made to count:
 
-Iteration
----------
-    1.  Build eligible items: estimated_price ≤ max_price × (1 + over_budget_pct%).
-    2.  Resolve each item's ManaPool card_id via GET /products/singles (batched, keyed by
-        scryfall_id) — required identifier on every optimizer cart item as of ~2026-08;
-        items with no match are dropped rather than sent unidentified.
-    3.  If max_cart_usd is set, greedily pre-select the highest-value items that fit
-        within that estimated dollar cap (sorted by relative margin rate × qty).
-    4.  Run optimizer → baseline result.
-    5.  Phase 1 (if max_cart_usd set): remove seller packages, worst-gross-margin first,
-        until under budget.
-    6.  Phase 2a: batch-remove every negative-margin item via _bisect_batch_removal —
-        each item is validated standalone in a small parallel group before being
-        merged into the actual removal, never swept out in one blind whole-batch call.
-    7.  Phase 2b: same batch/bisect treatment for whatever's left (positive-margin but
-        marginal items), as its own pass — separate from 2a since mixing profitable
-        items in would make most of 2a's groups fail to improve net value. Neither
-        pass is bounded by max_iterations — batching makes an iteration cap
-        unnecessary here, unlike the one-at-a-time loop this replaced.
+    1.  Build eligible items. An item whose cheapest listing is above max_price
+        (× over_budget_pct) is never eligible: it can't add value at any shipping cost.
+    2.  Resolve each item's ManaPool identifier via GET /products/singles (batched).
+    3.  Greedily pre-select the best value-per-dollar items within the build budget
+        (target_cart_usd, or 80% of max_cart_usd); the rest form the expansion pool.
+    4.  Baseline optimizer call. After every call, GET /inventory/listings prices each
+        cart line (not rate-limited), so decisions use real prices, not the pre-fetch.
+    5.  Search (_search) until OPTIMIZER_CALLS_PER_RUN calls are spent, ManaPool reports
+        the quota used up, or nothing is left to try: trim to the cap, prune losers and
+        marginal items in batches, and add pool items in batches sized to the headroom.
 
-Total API calls: 1 (card_id resolution, batched at 100/call) + 1 (baseline)
-                + Phase 1 removals + Phase 2 (O(n / max_parallel) rounds, not one-per-item)
-                + Phase 3/4 (≤ max_iterations new-seller probes).
+    Neither /prices/singles nor the optimizer response says which seller a listing
+    belongs to, so shipping can't be attributed per seller; each batch's validation
+    call is what measures it.
 """
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import logging
 import re
-from typing import Callable, Iterable, TYPE_CHECKING
+from typing import Iterable, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from manabot.api.scryfall import ScryfallClient
@@ -57,7 +50,12 @@ from manabot.models import (
     PriceListing,
     _CONDITION_RANK,
 )
-from manabot.api.manapool import ManaPool409Error, ManaPoolAPIError, ManaPoolClient
+from manabot.api.manapool import (
+    ManaPool409Error,
+    ManaPoolAPIError,
+    ManaPoolClient,
+    ManaPoolQuotaExhausted,
+)
 
 log = logging.getLogger(__name__)
 
@@ -211,16 +209,6 @@ def build_request_items(
             )
             continue
 
-        # Free riders only need *a* profitable listing from a seller already in the cart,
-        # not the cheapest one overall — keep every seller's cheapest such listing.
-        # Never above max_price, even when over_budget_pct allows overage elsewhere.
-        rider_cap = item.max_price_usd * (1.0 + min(over_budget_pct, 0.0) / 100.0)
-        seller_listings: dict[str, PriceListing] = {}
-        for l in listings:
-            if l.seller_id and l.price_usd < rider_cap:
-                if l.seller_id not in seller_listings or l.price_usd < seller_listings[l.seller_id].price_usd:
-                    seller_listings[l.seller_id] = l
-
         items.append(CartRequestItem(
             buy_list_item=item,
             set_code=best_listing.set_code,
@@ -231,41 +219,9 @@ def build_request_items(
             seller_id=best_listing.seller_id,
             scryfall_id=best_listing.scryfall_id,
             is_token=best_listing.is_token,
-            seller_listings=seller_listings,
         ))
 
     return items
-
-
-def _free_riders(
-    pool: list[CartRequestItem],
-    sellers: set[str],
-    exclude_names: set[str],
-) -> list[CartRequestItem]:
-    """Pool items with a profitable listing from one of sellers, re-based onto that listing.
-
-    Each candidate's estimated price/margin/seller (and set_code, for unpinned rows) are
-    replaced with its cheapest listing among those sellers, so ranking and the seller
-    estimate reflect the free ride rather than the card's cheapest listing on ManaPool.
-    Items with no seller_listings fall back to matching on their own seller_id.
-    """
-    riders: list[CartRequestItem] = []
-    for x in pool:
-        if x.buy_list_item.card_name in exclude_names:
-            continue
-        options = [l for s, l in x.seller_listings.items() if s in sellers]
-        if options:
-            l = min(options, key=lambda l: l.price_usd)
-            riders.append(dataclasses.replace(
-                x,
-                seller_id=l.seller_id,
-                estimated_price=l.price_usd,
-                estimated_margin=x.buy_list_item.max_price_usd - l.price_usd,
-                set_code=x.set_code if x.collector_number else l.set_code,
-            ))
-        elif not x.seller_listings and x.seller_id in sellers and x.estimated_margin > 0:
-            riders.append(x)
-    return riders
 
 
 def _resolve_card_ids(items: list[CartRequestItem], client: ManaPoolClient) -> list[CartRequestItem]:
@@ -332,25 +288,6 @@ def _select_within_budget(
     return selected
 
 
-def _group_by_seller(
-    items: list[CartRequestItem],
-) -> list[tuple[str, list[CartRequestItem]]]:
-    """Group items by seller, sorted by ascending total estimated margin (worst first).
-
-    Items without a seller_id each get a unique singleton key so they fall back to
-    per-item removal rather than all collapsing into one unknown-seller group.
-    Returns [(seller_key, items)] with the lowest-gross-margin seller first.
-    """
-    groups: dict[str, list[CartRequestItem]] = {}
-    for item in items:
-        key = item.seller_id if item.seller_id else f"__solo_{id(item)}"
-        groups.setdefault(key, []).append(item)
-    return sorted(
-        groups.items(),
-        key=lambda kv: sum(x.estimated_margin for x in kv[1]),
-    )
-
-
 def _is_better(
     new: CartResult,
     current_best: CartResult | None,
@@ -387,11 +324,6 @@ def split_forced_value(cart: CartResult, forced_names: frozenset[str]) -> tuple[
     forced_cost = sum(x.estimated_price * x.buy_list_item.target_quantity for x in forced)
     forced_value = sum(x.buy_list_item.max_price_usd * x.buy_list_item.target_quantity for x in forced)
     return forced_cost, cart.net_value_usd - (forced_value - forced_cost)
-
-
-def _sellers_in_cart(result: CartResult) -> set[str]:
-    """Return seller IDs from the items currently in a CartResult."""
-    return {item.seller_id for item in result.items if item.seller_id}
 
 
 def _build_optimizer_payload(items: list[CartRequestItem]) -> list[dict]:
@@ -447,6 +379,7 @@ def _score(items: list[CartRequestItem], raw: dict) -> CartResult:
         total_usd=total,
         value_budget_usd=value_budget,
         net_value_usd=value_budget - total,
+        seller_count=int(totals.get("seller_count") or 0),
     )
 
 
@@ -466,148 +399,442 @@ def _run_single(
         exclude_universes_beyond=exclude_universes_beyond,
         exclude_preorder=exclude_preorder,
     )
-    # Log a raw cart item sample at DEBUG so we can discover any undocumented seller fields.
-    if log.isEnabledFor(logging.DEBUG) and raw.get("cart"):
-        log.debug("Raw optimizer cart item (sample): %s", raw["cart"][0])
     return _score(items, raw)
 
 
-# Higher = smaller, more numerous groups per round (finer-grained per-item validation,
-# since a group only gets merged in after checking out on its own — see
-# _bisect_batch_removal), at the cost of more concurrent requests to ManaPool per round.
-_DEFAULT_MAX_PARALLEL_TRIALS = 8
+# ---------------------------------------------------------------------------
+# Call-budgeted search
+# ---------------------------------------------------------------------------
 
-# How many of those group trials run at the same time. Kept separate from the group
-# count: ManaPool rate-limits the optimizer, and 8 simultaneous calls drew a wall of
-# HTTP 429s (2026-11-30). The client also retries 429 with backoff.
-_MAX_CONCURRENT_TRIALS = 2
+# ManaPool allows 30 optimizer calls per hour and 3 per minute (RateLimit-Policy,
+# 2026-11-30). A run spends at most this many and stops sooner if ManaPool reports the
+# hourly quota is gone or the search runs out of things to try. ManaPoolClient sleeps
+# through the per-minute window itself.
+OPTIMIZER_CALLS_PER_RUN = 30
+
+# Roughly how many of a batch of additions are assumed to bring a new seller (and its
+# shipping) when sizing the batch against the cap's headroom. A guess; the validation
+# call gives the real total and pruning fixes any overshoot.
+_NEW_SELLER_SHARE = 0.5
+
+_INVENTORY_LOOKUP_BATCH = 50
 
 
-def _try_batch(
-    items_to_remove: list[CartRequestItem],
-    current: list[CartRequestItem],
-    client: ManaPoolClient,
-    run_kwargs: dict,
-) -> CartResult | None:
-    """Run one optimizer trial with `items_to_remove` pulled from `current`.
+def _norm_name(name: str) -> str:
+    """Card name key for matching cart lines to request items (front face, casefolded)."""
+    return name.split(" // ")[0].strip().casefold()
 
-    Returns None (rather than raising) when the trial fails or removes everything, so
-    callers can treat a failed trial as simply rejected — the same tolerance the
-    sequential Phase 1/2 loops already have for a single bad trial.
+
+def _attach_actual_costs(result: CartResult, client: ManaPoolClient) -> None:
+    """Fill result.item_costs with what each item's cart lines actually cost.
+
+    The optimizer returns only inventory_id + quantity per line; GET /inventory/listings
+    turns those into price and card (but not seller). That endpoint isn't under the
+    optimizer's rate limit. Lines are attributed to request items by pinned scryfall_id,
+    else by card name. On any failure item_costs stays empty and callers fall back to the
+    pre-fetched estimates.
     """
-    remove_ids = {id(x) for x in items_to_remove}
-    trial_set = [x for x in current if id(x) not in remove_ids]
-    if not trial_set:
-        return None
+    lines = [l for l in result.raw_cart if l.get("inventory_id")]
+    if not lines:
+        return
+    ids = [l["inventory_id"] for l in lines]
+    details: dict[str, dict] = {}
     try:
-        return _run_single(trial_set, client, **run_kwargs)
-    except ManaPoolAPIError as e:
-        log.debug("Trial removing %d item(s) failed (%s)", len(items_to_remove), e)
-        return None
+        for i in range(0, len(ids), _INVENTORY_LOOKUP_BATCH):
+            for d in client.get_inventory_details(ids[i:i + _INVENTORY_LOOKUP_BATCH]):
+                if d.get("id"):
+                    details[d["id"]] = d
+    except Exception as e:  # noqa: BLE001 — pricing detail is an optimization, never fatal
+        log.info("Couldn't look up cart line prices (%s) — using pre-fetched estimates", e)
+        return
 
+    by_sid: dict[str, list[CartRequestItem]] = {}
+    by_name: dict[str, list[CartRequestItem]] = {}
+    for item in result.items:
+        if item.buy_list_item.scryfall_id:
+            by_sid.setdefault(item.buy_list_item.scryfall_id, []).append(item)
+        by_name.setdefault(_norm_name(item.buy_list_item.card_name), []).append(item)
+    remaining = {id(x): x.buy_list_item.target_quantity for x in result.items}
 
-def _chunk(items: list, n: int) -> list[list]:
-    """Split items into up to n roughly-equal, non-empty chunks."""
-    if not items:
-        return []
-    n = max(1, min(n, len(items)))
-    size = -(-len(items) // n)  # ceil division
-    return [items[i:i + size] for i in range(0, len(items), size)]
-
-
-def _bisect_batch_removal(
-    candidates: list[CartRequestItem],
-    current: list[CartRequestItem],
-    current_result: CartResult,
-    client: ManaPoolClient,
-    run_kwargs: dict,
-    accept: Callable[[CartResult, CartResult], bool],
-    max_parallel: int = _DEFAULT_MAX_PARALLEL_TRIALS,
-) -> tuple[list[CartRequestItem], CartResult, list[CartRequestItem]]:
-    """Try removing every item in `candidates` from `current`, using small parallel
-    groups rather than one all-or-nothing sweep — so a removal only ever gets committed
-    after it (or a small group containing it) has been checked on its own, not because
-    it happened to ride along in a large batch whose *aggregate* looked fine.
-
-    Deliberately does NOT try removing the whole candidate list in one call: a big
-    batch passing net_value_usd doesn't mean every item in it individually deserved
-    removal — a few genuinely-good items could ride along, their loss masked by
-    everything else in the same batch actually being bad. Smaller groups make that
-    much less likely without going all the way back to one-call-per-item.
-
-    1. Split candidates into up to `max_parallel` groups and fire all of their removal
-       trials at once (ThreadPoolExecutor — these are I/O-bound waits on ManaPool, not
-       CPU work, so real Python threads parallelize them fine). Each group is tested
-       standalone against the *same* current baseline.
-    2. Groups whose standalone removal would be accepted are merged into one "validate
-       the combined removal" call — a single trial removing all of them together, since
-       two groups accepted independently can still interact (e.g. both leaning on the
-       same seller's shipping) in ways a standalone probe can't see. This still only
-       combines groups that already passed their own smaller-granularity check.
-    3. If that combined validation holds up, commit it and recurse only on whatever's
-       left over (re-chunked into smaller groups again next round). If it doesn't hold
-       up, fall back to recursing into every group individually — same guarantee as
-       before, just rarer to hit.
-    4. A group of one candidate is the base case: test it directly, no further chunking.
-
-    A failed API call for any trial counts as a rejected trial rather than raising.
-    Returns (updated current, updated current_result, items actually removed).
-    """
-    if not candidates:
-        return current, current_result, []
-
-    if len(candidates) == 1:
-        whole = _try_batch(candidates, current, client, run_kwargs)
-        if whole is not None and accept(whole, current_result):
-            remove_ids = {id(x) for x in candidates}
-            return [x for x in current if id(x) not in remove_ids], whole, list(candidates)
-        return current, current_result, []
-
-    groups = _chunk(candidates, max_parallel)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(groups), _MAX_CONCURRENT_TRIALS)) as pool:
-        futures = [pool.submit(_try_batch, g, current, client, run_kwargs) for g in groups]
-        results = [f.result() for f in futures]
-
-    accepted_mask = [res is not None and accept(res, current_result) for res in results]
-    accepted_groups = [g for g, ok in zip(groups, accepted_mask) if ok]
-    rejected_groups = [g for g, ok in zip(groups, accepted_mask) if not ok]
-
-    if accepted_groups:
-        merged_candidates = [x for g in accepted_groups for x in g]
-        merged = _try_batch(merged_candidates, current, client, run_kwargs)
-        if merged is not None and accept(merged, current_result):
-            remove_ids = {id(x) for x in merged_candidates}
-            new_current = [x for x in current if id(x) not in remove_ids]
-            leftover = [x for g in rejected_groups for x in g]
-            new_current, new_result, more_removed = _bisect_batch_removal(
-                leftover, new_current, merged, client, run_kwargs, accept, max_parallel,
-            )
-            return new_current, new_result, merged_candidates + more_removed
-        # Combined validation didn't hold up despite each group looking fine alone (an
-        # interaction effect) — fall through to the full per-group recursion below,
-        # since the baseline may shift as groups get applied and stale probe results
-        # can no longer be trusted.
-        removed_all: list[CartRequestItem] = []
-        for g in groups:
-            current, current_result, removed = _bisect_batch_removal(
-                g, current, current_result, client, run_kwargs, accept, max_parallel,
-            )
-            removed_all.extend(removed)
-        return current, current_result, removed_all
-
-    # Nothing was accepted in the probe, so the baseline hasn't moved — a rejected
-    # single-item group's result is still valid, no need to re-test it. Only groups
-    # with more than one item need recursing into (to find a smaller sub-batch that
-    # might still work within them).
-    removed_all = []
-    for g in groups:
-        if len(g) == 1:
-            continue
-        current, current_result, removed = _bisect_batch_removal(
-            g, current, current_result, client, run_kwargs, accept, max_parallel,
+    costs: dict[int, float] = {}
+    unattributed = 0
+    for line in lines:
+        d = details.get(line["inventory_id"])
+        single = ((d or {}).get("product") or {}).get("single") or {}
+        candidates = (
+            by_sid.get(single.get("scryfall_id") or "")
+            or by_name.get(_norm_name(single.get("name") or ""))
         )
-        removed_all.extend(removed)
-    return current, current_result, removed_all
+        if d is None or not candidates:
+            unattributed += 1
+            continue
+        qty = int(line.get("quantity_selected") or 1)
+        item = next((x for x in candidates if remaining[id(x)] > 0), candidates[0])
+        remaining[id(item)] -= qty
+        costs[id(item)] = costs.get(id(item), 0.0) + (d.get("price_cents") or 0) / 100.0 * qty
+    if unattributed:
+        log.debug("%d cart line(s) couldn't be matched to a buy list item", unattributed)
+    result.item_costs = costs
+
+
+def _fee_rate(result: CartResult) -> float:
+    return result.fees_usd / result.subtotal_usd if result.subtotal_usd > 0 else 0.0
+
+
+def _shipping_per_seller(result: CartResult) -> float:
+    """Average shipping per seller package: roughly what one more seller costs."""
+    sellers = result.seller_count or len(result.raw_cart) or 1
+    return result.shipping_usd / sellers
+
+
+def _item_cost(item: CartRequestItem, result: CartResult) -> float:
+    return result.item_costs.get(id(item), item.estimated_price * item.buy_list_item.target_quantity)
+
+
+def _item_net(item: CartRequestItem, result: CartResult) -> float:
+    """Item's value minus its card cost and fee share (no shipping) in this cart."""
+    value = item.buy_list_item.max_price_usd * item.buy_list_item.target_quantity
+    return value - _item_cost(item, result) * (1.0 + _fee_rate(result))
+
+
+def _within_cap(result: CartResult, max_cart_usd: float | None) -> bool:
+    return max_cart_usd is None or result.total_usd <= max_cart_usd
+
+
+class _Search:
+    """Runs optimizer calls against the per-run call budget."""
+
+    def __init__(self, client: ManaPoolClient, run_kwargs: dict, max_calls: int) -> None:
+        self.client = client
+        self.run_kwargs = run_kwargs
+        self.max_calls = max_calls
+        self.calls = 0
+        self.quota_exhausted = False
+
+    def can_call(self) -> bool:
+        return not self.quota_exhausted and self.calls < self.max_calls
+
+    def run(self, items: list[CartRequestItem], *, raise_errors: bool = False) -> CartResult | None:
+        """One optimizer call, scored and priced. Returns None when the call fails (a
+        rejected trial) or the budget is spent; raise_errors re-raises instead (baseline)."""
+        if not self.can_call():
+            return None
+        self.calls += 1
+        try:
+            result = _run_single(items, self.client, **self.run_kwargs)
+        except ManaPoolQuotaExhausted as e:
+            self.calls -= 1  # nothing was spent
+            self.quota_exhausted = True
+            log.info("%s — stopping with the best cart so far", e)
+            if raise_errors:
+                raise
+            return None
+        except ManaPoolAPIError as e:
+            if raise_errors:
+                raise
+            log.info("Optimizer trial failed (%s) — treated as rejected", e)
+            return None
+        _attach_actual_costs(result, self.client)
+        result.optimizer_calls = self.calls
+        return result
+
+
+def _removal_rungs(
+    current: CartResult, forced_names: frozenset[str], locked: set[int],
+) -> list[list[CartRequestItem]]:
+    """Batches to try removing, most aggressive first.
+
+    Losers cost more than they're worth even before shipping. Marginal items are worth
+    less than one seller's average shipping, so they only pay off when they share a
+    seller with other cards; we can't see sellers, so the validation call decides.
+    """
+    ship = _shipping_per_seller(current)
+    optional = [
+        x for x in current.items
+        if x.buy_list_item.card_name not in forced_names and id(x) not in locked
+    ]
+    losers = [x for x in optional if _item_net(x, current) < 0]
+    marginal = sorted(
+        (x for x in optional if 0 <= _item_net(x, current) < ship),
+        key=lambda x: _item_net(x, current),
+    )
+    out: list[list[CartRequestItem]] = []
+    for rung in (losers + marginal, losers, marginal[: len(marginal) // 2]):
+        if rung and not any({id(x) for x in rung} == {id(x) for x in r} for r in out):
+            out.append(rung)
+    return out
+
+
+def _trim_plan(
+    current: CartResult, forced_names: frozenset[str], max_cart_usd: float, aggressiveness: float,
+) -> list[CartRequestItem]:
+    """Worst value-per-dollar items whose removal should bring the cart under the cap."""
+    fee = _fee_rate(current)
+    excess = (current.total_usd - max_cart_usd) * aggressiveness
+    optional = sorted(
+        (x for x in current.items if x.buy_list_item.card_name not in forced_names),
+        key=lambda x: _item_net(x, current) / max(_item_cost(x, current), 0.01),
+    )
+    plan: list[CartRequestItem] = []
+    freed = 0.0
+    for x in optional:
+        if freed >= excess:
+            break
+        plan.append(x)
+        freed += _item_cost(x, current) * (1.0 + fee)
+    return plan
+
+
+def _pick_additions(
+    pool: list[CartRequestItem],
+    current: CartResult,
+    max_cart_usd: float | None,
+    rejected: set[str],
+    limit: int | None,
+    extra_headroom: float = 0.0,
+    exclude: frozenset[str] = frozenset(),
+) -> list[CartRequestItem]:
+    """Best value-per-dollar pool items that should fit the cap's headroom together
+    (plus extra_headroom, e.g. what a swap frees up)."""
+    fee = _fee_rate(current)
+    new_seller_cost = _shipping_per_seller(current) * _NEW_SELLER_SHARE
+    in_cart = {x.buy_list_item.card_name for x in current.items}
+
+    def net(x: CartRequestItem) -> float:
+        return (x.buy_list_item.max_price_usd - x.estimated_price * (1.0 + fee)) * x.buy_list_item.target_quantity
+
+    candidates = sorted(
+        (x for x in pool
+         if x.buy_list_item.card_name not in in_cart
+         and x.buy_list_item.card_name not in rejected
+         and x.buy_list_item.card_name not in exclude
+         and x.estimated_price > 0 and net(x) > 0),
+        key=lambda x: net(x) / (x.estimated_price * x.buy_list_item.target_quantity),
+        reverse=True,
+    )
+    headroom = (max_cart_usd - current.total_usd + extra_headroom) if max_cart_usd is not None else float("inf")
+    picks: list[CartRequestItem] = []
+    seen: set[str] = set()
+    spend = 0.0
+    for x in candidates:
+        if limit is not None and len(picks) >= limit:
+            break
+        if x.buy_list_item.card_name in seen:
+            continue
+        cost = x.estimated_price * x.buy_list_item.target_quantity * (1.0 + fee) + new_seller_cost
+        if spend + cost > headroom:
+            continue
+        picks.append(x)
+        seen.add(x.buy_list_item.card_name)
+        spend += cost
+    return picks
+
+
+def _pool_unit_rate(x: CartRequestItem, fee: float) -> float:
+    """Estimated net value per dollar of a pool item."""
+    cost = x.estimated_price * x.buy_list_item.target_quantity
+    return (x.buy_list_item.max_price_usd * x.buy_list_item.target_quantity - cost * (1.0 + fee)) / cost
+
+
+def _swap_plan(
+    current: CartResult,
+    pool: list[CartRequestItem],
+    forced_names: frozenset[str],
+    keep: set[int],
+    rejected: set[str],
+    max_cart_usd: float,
+    size: int,
+) -> tuple[list[CartRequestItem], list[CartRequestItem]]:
+    """At the cap: swap up to `size` of the cart's worst value-per-dollar cards for pool
+    cards that should earn more with the money freed. Returns (out, in), or two empty
+    lists when no swap looks worthwhile on estimates."""
+    fee = _fee_rate(current)
+    in_cart = {x.buy_list_item.card_name for x in current.items}
+    best_pool_rate = max(
+        (_pool_unit_rate(x, fee) for x in pool
+         if x.buy_list_item.card_name not in in_cart and x.buy_list_item.card_name not in rejected
+         and x.estimated_price > 0),
+        default=0.0,
+    )
+    weakest = sorted(
+        (x for x in current.items
+         if x.buy_list_item.card_name not in forced_names and id(x) not in keep),
+        key=lambda x: _item_net(x, current) / max(_item_cost(x, current), 0.01),
+    )
+    out = [x for x in weakest[:size]
+           if _item_net(x, current) / max(_item_cost(x, current), 0.01) < best_pool_rate]
+    if not out:
+        return [], []
+    freed = sum(_item_cost(x, current) * (1.0 + fee) for x in out)
+    incoming = _pick_additions(
+        pool, current, max_cart_usd, rejected, None,
+        extra_headroom=freed, exclude=frozenset(x.buy_list_item.card_name for x in out),
+    )
+    gain = sum(
+        (x.buy_list_item.max_price_usd - x.estimated_price * (1.0 + fee)) * x.buy_list_item.target_quantity
+        for x in incoming
+    )
+    if gain <= sum(_item_net(x, current) for x in out):
+        return [], []
+    return out, incoming
+
+
+_INITIAL_SWAP_SIZE = 4
+
+
+def _search(
+    search: _Search,
+    baseline: CartResult,
+    pool: list[CartRequestItem],
+    forced_names: frozenset[str],
+    max_cart_usd: float | None,
+) -> CartResult:
+    """Improve the baseline until the call budget runs out or nothing is left to try.
+
+    Each round is one of, in priority order:
+      1. Over the cap: drop the worst value-per-dollar items in one batch.
+      2. Prune: drop losers and marginal items in one batch (falling back to smaller
+         batches), judged on each line's real price from the last call.
+      3. Expand: add as many of the best pool items as fit the cap's headroom, in one
+         call. A card that lands with a seller already in the cart adds no shipping, so
+         free riders come out ahead here without knowing sellers in advance. If the
+         batch doesn't pay off, its clearly good cards get one retry on their own and
+         later batches shrink.
+      4. Swap (at the cap, once nothing more fits): trade the cart's worst value-per-
+         dollar cards for pool cards that should earn more with the freed money, in
+         one call; failed swaps shrink until single cards are locked in.
+    Every accepted call improves net value (or, over the cap, cuts the total), and every
+    rejected one locks or rejects items or shrinks the batch, so the loop converges.
+    """
+    current = baseline
+    best = baseline
+    locked: set[int] = set()     # removal tried and rejected
+    rejected: set[str] = set()   # names that didn't pay off, or were pruned for good
+    pruned_once: set[str] = set()
+    pool = list(pool)
+    add_limit: int | None = None
+    swap_size = _INITIAL_SWAP_SIZE
+    swap_kept: set[int] = set()  # swapping these out alone didn't pay
+    trim_aggressiveness = 1.0
+
+    def adopt(result: CartResult) -> None:
+        nonlocal current, best
+        current = result
+        if _is_better(result, best, max_cart_usd):
+            best = result
+
+    while search.can_call():
+        if not _within_cap(current, max_cart_usd):
+            plan = _trim_plan(current, forced_names, max_cart_usd, trim_aggressiveness)
+            if not plan or len(plan) >= len(current.items):
+                log.warning("Cart is $%.2f, over the $%.2f cap, with nothing left to drop",
+                            current.total_usd, max_cart_usd)
+                break
+            remove = {id(x) for x in plan}
+            trial = search.run([x for x in current.items if id(x) not in remove])
+            if trial is not None and _is_better(trial, current, max_cart_usd):
+                log.info("Over cap: dropped %d item(s) — total $%.2f → $%.2f",
+                         len(plan), current.total_usd, trial.total_usd)
+                rejected.update(x.buy_list_item.card_name for x in plan)
+                adopt(trial)
+                trim_aggressiveness = 1.0
+            else:
+                trim_aggressiveness *= 2
+            continue
+
+        rungs = _removal_rungs(current, forced_names, locked)
+        if rungs:
+            for rung in rungs:
+                if not search.can_call():
+                    break
+                remove = {id(x) for x in rung}
+                kept = [x for x in current.items if id(x) not in remove]
+                if not kept:
+                    continue
+                trial = search.run(kept)
+                if trial is not None and _within_cap(trial, max_cart_usd) \
+                        and trial.net_value_usd >= current.net_value_usd:
+                    log.info("Pruned %d item(s) — net $%+.2f → $%+.2f",
+                             len(rung), current.net_value_usd, trial.net_value_usd)
+                    # Losers are out for good. A marginal card may have been riding
+                    # free with a seller still in the cart, so it goes back in the pool
+                    # once, to be re-added on its own merits.
+                    for x in rung:
+                        name = x.buy_list_item.card_name
+                        if _item_net(x, current) < 0 or name in pruned_once:
+                            rejected.add(name)
+                        else:
+                            pruned_once.add(name)
+                            pool.append(x)
+                    adopt(trial)
+                    break
+            else:
+                # No rung paid off: these items stay.
+                for rung in rungs:
+                    locked.update(id(x) for x in rung)
+            continue
+
+        additions = _pick_additions(pool, current, max_cart_usd, rejected, add_limit)
+        if not additions:
+            # Nothing more fits. With calls left, trade the weakest cards for better ones.
+            if max_cart_usd is None or swap_size < 1:
+                break
+            out, incoming = _swap_plan(current, pool, forced_names, swap_kept, rejected, max_cart_usd, swap_size)
+            if not out or not incoming:
+                break
+            out_ids = {id(x) for x in out}
+            trial = search.run([x for x in current.items if id(x) not in out_ids] + incoming)
+            if trial is not None and _within_cap(trial, max_cart_usd)                     and trial.net_value_usd > current.net_value_usd:
+                log.info("Swapped %d item(s) for %d — net $%+.2f → $%+.2f",
+                         len(out), len(incoming), current.net_value_usd, trial.net_value_usd)
+                rejected.update(x.buy_list_item.card_name for x in out)
+                adopt(trial)
+            else:
+                if trial is not None and trial.item_costs:
+                    rejected.update(x.buy_list_item.card_name for x in incoming if _item_net(x, trial) < 0)
+                if len(out) == 1:
+                    swap_kept.add(id(out[0]))
+                swap_size = max(1, len(out) // 2) if len(out) > 1 else swap_size
+            continue
+        trial = search.run(current.items + additions)
+        if trial is not None and _within_cap(trial, max_cart_usd) \
+                and trial.net_value_usd > current.net_value_usd:
+            log.info("Added %d item(s) — net $%+.2f → $%+.2f",
+                     len(additions), current.net_value_usd, trial.net_value_usd)
+            if len(additions) == 1:
+                locked.add(id(additions[0]))  # this call already showed it pays its way
+            adopt(trial)
+            continue
+
+        # The batch didn't pay off as a whole. Cards that beat a whole seller's shipping
+        # on their own get one retry without the rest; cards that lost money are out.
+        keep: list[CartRequestItem] = []
+        if trial is not None:
+            ship = _shipping_per_seller(trial)
+            keep = [x for x in additions if _item_net(x, trial) >= ship]
+            if trial.item_costs:
+                rejected.update(x.buy_list_item.card_name for x in additions if _item_net(x, trial) < 0)
+        if keep and len(keep) < len(additions) and search.can_call():
+            retry = search.run(current.items + keep)
+            if retry is not None and _within_cap(retry, max_cart_usd) \
+                    and retry.net_value_usd > current.net_value_usd:
+                log.info("Added %d of %d item(s) — net $%+.2f → $%+.2f",
+                         len(keep), len(additions), current.net_value_usd, retry.net_value_usd)
+                keep_ids = {id(x) for x in keep}
+                rejected.update(x.buy_list_item.card_name for x in additions if id(x) not in keep_ids)
+                adopt(retry)
+                continue
+        if len(additions) == 1:
+            rejected.add(additions[0].buy_list_item.card_name)
+        add_limit = max(1, len(additions) // 2)
+
+    log.info(
+        "Optimizer search done: %d call(s)%s; best net $%+.2f, total $%.2f",
+        search.calls, " (ManaPool quota used up)" if search.quota_exhausted else "",
+        best.net_value_usd, best.total_usd,
+    )
+    best.optimizer_calls = search.calls
+    return best
 
 
 def find_best_cart(
@@ -615,7 +842,6 @@ def find_best_cart(
     client: ManaPoolClient,
     over_budget_pct: float = 0.0,
     max_cart_usd: float | None = None,
-    max_iterations: int = 5,
     optimizer_model: str = "lowest_price",
     destination_country: str = "US",
     preselected: list[CartRequestItem] | None = None,
@@ -624,8 +850,8 @@ def find_best_cart(
     target_cart_usd: float | None = None,
     expansion_pool: list[CartRequestItem] | None = None,
     forced_card_names: frozenset[str] | None = None,
-    max_parallel: int = _DEFAULT_MAX_PARALLEL_TRIALS,
     forced_quantities: dict[str, int] | None = None,
+    max_calls: int = OPTIMIZER_CALLS_PER_RUN,
 ) -> CartResult | None:
     """Find the cart configuration that maximizes net value.
 
@@ -636,49 +862,24 @@ def find_best_cart(
         target_cart_usd:   Initial build budget. Cards are pre-selected to fit within
                            this amount, leaving headroom for shipping and expansion.
                            Defaults to max_cart_usd × 0.80 when None.
-        expansion_pool:    Additional CartRequestItems to try as free riders (Phase 3)
-                           or new-seller candidates (Phase 4) after the main optimize.
+        expansion_pool:    Additional CartRequestItems the search may add (e.g.
+                           arbitrage riders), alongside buy list items that didn't fit
+                           the build budget.
         forced_card_names: Card names that must always be in the cart. Forced items
-                           bypass the build-budget selection, are never removed in
-                           Phase 2, and are re-added if their seller's package is
-                           dropped in Phase 1 (the optimizer sources them elsewhere).
+                           bypass the build-budget selection and are never removed.
                            Their cost still counts toward max_cart_usd.
         forced_quantities: Per-card quantity overrides for forced cards (see
                            parse_forced_cards); replaces the buy list row's
-                           target_quantity for this run only. Forced cards
-                           without an entry buy their full target_quantity.
-        max_parallel:      Phase 2's group size knob (see _bisect_batch_removal) —
-                           higher means smaller, more numerous groups per round (each
-                           validated standalone before merging) at the cost of more
-                           concurrent calls per round. Set >= the candidate count to
-                           make every group size 1 (no batching at all, still parallel).
-
-    Iteration
-    ---------
-        1.  Build eligible items: estimated_price ≤ max_price × (1 + over_budget_pct%).
-        2.  If target_cart_usd is set, greedily pre-select items within that budget,
-            keeping the rest as an expansion pool for later phases. If target_cart_usd
-            is None and max_cart_usd is set, defaults to max_cart_usd × 0.80.
-        3.  Run optimizer → baseline result.
-        4.  Phase 1: If cart total > max_cart_usd, remove worst-margin seller packages.
-        5.  Phase 2a: batch-remove negative-margin items via _bisect_batch_removal —
-            small parallel groups validated standalone before merging, not one blind
-            whole-batch call. Phase 2b: same treatment for whatever's left
-            (positive-margin but marginal items), as a separate pass. Neither is
-            bounded by max_iterations.
-        6.  Phase 3 (when expansion pool exists): add free-rider cards from sellers
-            already in the cart — their shipping is already paid.
-        7.  Phase 4 (when expansion pool exists): try the best-margin card from each
-            new seller; check for free riders from that seller before accepting.
+                           target_quantity for this run only.
+        max_calls:         Optimizer calls this run may spend (default: ManaPool's
+                           hourly quota). The run also stops when ManaPool says the
+                           quota is used up, keeping the best cart found.
 
     Pass preselected to bypass build_request_items and _select_within_budget
     (e.g. when the caller has already done greedy budget packing for arbitrage).
 
-    Total API calls: 1-2 (card_id resolution, batched at 100/call) + 1 (baseline)
-                    + Phase 1 removals + Phase 2 (O(log n) typical, not one-per-item)
-                    + Phase 3 free riders + Phase 4 (≤ max_iterations new-seller probes).
+    Raises ManaPoolQuotaExhausted if not even the baseline call can be made.
     """
-    _run_expansion = target_cart_usd is not None or expansion_pool is not None
     forced_names: frozenset[str] = frozenset(forced_card_names or ())
 
     if forced_names:
@@ -702,13 +903,13 @@ def find_best_cart(
 
     if preselected is not None:
         eligible = list(preselected)
-        _extra_pool: list[CartRequestItem] = list(expansion_pool or [])
+        pool: list[CartRequestItem] = list(expansion_pool or [])
     else:
+        # build_request_items drops every item whose cheapest listing is over max_price
+        # (× over_budget_pct): it can't add value whatever the shipping.
         all_eligible = build_request_items(match_results, over_budget_pct, scryfall=scryfall)
 
-        # Forced items bypass the price filter — include them even when their listing
-        # price exceeds max_price × (1 + over_budget_pct%). Build them separately
-        # with a permissive threshold and merge any that aren't already present.
+        # Forced items bypass the price filter.
         if forced_names:
             forced_results = [r for r in match_results if r.buy_list_item.card_name in forced_names]
             if forced_results:
@@ -723,8 +924,6 @@ def find_best_cart(
         forced_eligible = [x for x in all_eligible if x.buy_list_item.card_name in forced_names]
         optional_eligible = [x for x in all_eligible if x.buy_list_item.card_name not in forced_names]
 
-        # When target_cart_usd is set the caller wants an explicit build budget with
-        # headroom for shipping + expansion; otherwise fall back to the 20% reserve.
         build_budget = (
             target_cart_usd if target_cart_usd is not None
             else (max_cart_usd * 0.80 if max_cart_usd is not None else None)
@@ -735,48 +934,47 @@ def find_best_cart(
             forced_cost = sum(
                 x.estimated_price * x.buy_list_item.target_quantity for x in forced_eligible
             )
-            optional_budget = max(0.0, build_budget - forced_cost)
-            selected_optional = _select_within_budget(optional_eligible, optional_budget)
+            selected_optional = _select_within_budget(optional_eligible, max(0.0, build_budget - forced_cost))
             eligible = selected_optional + forced_eligible
             if not eligible:
                 log.warning(
                     "No items fit within the $%.2f build budget at estimated prices", build_budget
                 )
                 return None
-            if target_cart_usd is not None or forced_names:
-                selected_names = {x.buy_list_item.card_name for x in eligible}
-                _overflow = [x for x in optional_eligible if x.buy_list_item.card_name not in selected_names]
-                _run_expansion = True
-            else:
-                _overflow = []
+            selected_names = {x.buy_list_item.card_name for x in eligible}
+            overflow = [x for x in optional_eligible if x.buy_list_item.card_name not in selected_names]
         else:
             eligible = all_eligible
-            _overflow = []
-
-        _extra_pool = _overflow + list(expansion_pool or [])
+            overflow = []
+        pool = overflow + list(expansion_pool or [])
 
     eligible = _resolve_card_ids(eligible, client)
     if not eligible:
         log.warning("No eligible items have a resolvable ManaPool card_id")
         return None
-    _extra_pool = _resolve_card_ids(_extra_pool, client)
+    pool = _resolve_card_ids(pool, client)
 
-    log.info("Starting cart optimization: %d eligible items", len(eligible))
+    log.info("Starting cart optimization: %d eligible item(s), %d in the expansion pool, "
+             "up to %d optimizer call(s)", len(eligible), len(pool), max_calls)
+
+    search = _Search(
+        client,
+        dict(
+            model=optimizer_model,
+            destination=destination_country,
+            exclude_universes_beyond=any(r.buy_list_item.exclude_ub for r in match_results),
+            exclude_preorder=exclude_preorder,
+        ),
+        max_calls,
+    )
 
     # Baseline with 409 retry: some items may not exist in the optimizer index
     # (name mismatches, non-sanctioned-set printings, token DFCs, etc.).
-    # Remove each unresolvable item and retry until the baseline succeeds or nothing remains.
-    exclude_ub = any(r.buy_list_item.exclude_ub for r in match_results)
-    _run_kwargs = dict(
-        model=optimizer_model,
-        destination=destination_country,
-        exclude_universes_beyond=exclude_ub,
-        exclude_preorder=exclude_preorder,
-    )
     current = eligible
-    for _ in range(len(eligible)):
+    baseline: CartResult | None = None
+    while search.can_call():
         try:
-            current_result = _run_single(current, client, **_run_kwargs)
+            baseline = search.run(current, raise_errors=True)
             break
         except ManaPool409Error as e:
             if not e.unresolvable_names:
@@ -788,392 +986,15 @@ def find_best_cart(
             if not current:
                 log.warning("No items remain after removing unresolvable items")
                 return None
-    else:
-        log.warning("Could not establish a baseline cart after repeated 409 errors")
+    if baseline is None:
+        log.warning("Could not establish a baseline cart within the call budget")
         return None
-
-    best: CartResult | None = current_result if _is_better(current_result, None, max_cart_usd) else None
 
     log.info(
         "Baseline: %d items, budget $%.2f, cart $%.2f "
-        "(sub $%.2f + ship $%.2f + fees $%.2f), net $%+.2f",
-        len(current), current_result.value_budget_usd, current_result.total_usd,
-        current_result.subtotal_usd, current_result.shipping_usd,
-        current_result.fees_usd, current_result.net_value_usd,
+        "(sub $%.2f + ship $%.2f + fees $%.2f, %d seller(s)), net $%+.2f",
+        len(current), baseline.value_budget_usd, baseline.total_usd,
+        baseline.subtotal_usd, baseline.shipping_usd, baseline.fees_usd,
+        baseline.seller_count, baseline.net_value_usd,
     )
-
-    # Log per-seller breakdown so shipping concentration is visible.
-    seller_groups = _group_by_seller(current)
-    named_sellers = [(k, g) for k, g in seller_groups if not k.startswith("__solo_")]
-    if named_sellers:
-        avg_shipping = (
-            current_result.shipping_usd / len(named_sellers) if named_sellers else 0.0
-        )
-        log.info(
-            "Seller analysis: %d seller(s), avg $%.2f shipping/package — "
-            "Phase 1 will remove lowest-gross-margin packages first",
-            len(named_sellers), avg_shipping,
-        )
-        for key, grp in seller_groups:
-            if key.startswith("__solo_"):
-                continue
-            gross = sum(x.estimated_margin for x in grp)
-            cost = sum(x.estimated_price for x in grp)
-            log.debug(
-                "  seller %-24s  %2d item(s)  cost $%6.2f  gross $%+6.2f",
-                key, len(grp), cost, gross,
-            )
-
-    locked: set[int] = set()
-
-    # Phase 1: Budget enforcement — remove seller packages until under cap.
-    # Each iteration removes the entire package from the lowest-gross-margin seller.
-    # Removing a full package eliminates that seller's shipping overhead at once,
-    # reducing the problem from O(N_items) removals to O(N_sellers).
-    # Items without a seller_id are each treated as their own singleton so they fall
-    # back to per-item behavior rather than collapsing into one giant unknown group.
-    if max_cart_usd is not None:
-        locked_sellers: set[str] = set()
-        for _ in range(len(current) + 1):
-            if current_result.total_usd <= max_cart_usd:
-                break
-
-            ranked = [
-                (key, grp) for key, grp in _group_by_seller(current)
-                if key not in locked_sellers
-            ]
-            if not ranked:
-                log.warning(
-                    "All seller packages exhausted, still over budget ($%.2f > $%.2f). "
-                    "No valid cart found.",
-                    current_result.total_usd, max_cart_usd,
-                )
-                return best
-
-            worst_key, worst_grp = ranked[0]
-            worst_ids = {id(x) for x in worst_grp}
-            trial_set = [x for x in current if id(x) not in worst_ids]
-
-            # Forced items must remain in the cart even when their seller is removed.
-            # Re-add them without a seller constraint; the optimizer sources elsewhere.
-            if forced_names:
-                displaced_forced = [x for x in worst_grp if x.buy_list_item.card_name in forced_names]
-                if displaced_forced:
-                    trial_set = trial_set + displaced_forced
-                    log.info(
-                        "Forced item(s) %s displaced from seller %r — will be re-sourced",
-                        [x.buy_list_item.card_name for x in displaced_forced], worst_key,
-                    )
-
-            if not trial_set:
-                if len(worst_grp) == 1:
-                    log.warning(
-                        "Only seller %r remains at $%.2f — still exceeds cap $%.2f.",
-                        worst_key, current_result.total_usd, max_cart_usd,
-                    )
-                    return best
-                # Multiple items, single seller: can't drop the whole package.
-                # Fall back to removing the worst individual item within the group.
-                worst_in_grp = min(worst_grp, key=lambda x: x.estimated_margin)
-                trial_set = [x for x in current if x is not worst_in_grp]
-
-            try:
-                trial = _run_single(trial_set, client, **_run_kwargs)
-            except ManaPoolAPIError as e:
-                # A single failed trial (e.g. "no valid cart" for this combination)
-                # shouldn't crash the whole run — treat it like a rejected trial and
-                # keep going with the next-worst seller.
-                log.warning("Trial removing seller %r failed (%s) — keeping it, locking it", worst_key, e)
-                locked_sellers.add(worst_key)
-                continue
-            gross = sum(x.estimated_margin for x in worst_grp)
-            if trial.total_usd < current_result.total_usd:
-                log.info(
-                    "Removed seller %r (%d item(s), est. gross $%.2f) "
-                    "— total $%.2f → $%.2f",
-                    worst_key, len(worst_grp), gross,
-                    current_result.total_usd, trial.total_usd,
-                )
-                current = trial_set
-                current_result = trial
-                if _is_better(trial, best, max_cart_usd):
-                    best = trial
-            else:
-                log.info(
-                    "Kept seller %r (%d item(s), est. gross $%.2f) "
-                    "— removing them did not reduce total cost (shipping consolidation)",
-                    worst_key, len(worst_grp), gross,
-                )
-                locked_sellers.add(worst_key)
-        else:
-            log.warning("Budget enforcement loop exhausted without reaching cap.")
-
-    # Phase 2: Value optimization, batched — replaces the old one-at-a-time removal
-    # loop with _bisect_batch_removal, run in two passes:
-    #   2a. Negative-margin candidates only. Batching a *homogeneous* "these all look
-    #       bad" set means the very first whole-batch trial usually succeeds outright
-    #       (1 call resolves all of them), since removing genuinely unprofitable items
-    #       together almost always helps net value.
-    #   2b. Whatever's left (positive-margin but marginal items) gets the same
-    #       batch/bisect treatment, just as its own pass — mixing profitable items into
-    #       2a's batch would make that first whole-batch trial fail almost every time
-    #       (removing a profitable item on top of the bad ones is rarely a net win),
-    #       forcing unnecessary bisection. Keeping them separate lets 2a's common case
-    #       stay fast while 2b still gets parallel probing instead of the old
-    #       one-call-per-item loop.
-    # Neither pass is bounded by max_iterations — batching removes the need for an
-    # iteration cap here; max_iterations still bounds Phase 4's new-seller trials below.
-    def _phase2_accept(trial: CartResult, baseline: CartResult) -> bool:
-        return trial.net_value_usd >= baseline.net_value_usd
-
-    def _run_phase2_pass(label: str, candidates: list[CartRequestItem]) -> None:
-        nonlocal current, current_result, best
-        if not candidates:
-            return
-        current, current_result, removed = _bisect_batch_removal(
-            candidates, current, current_result, client, _run_kwargs, _phase2_accept, max_parallel,
-        )
-        if removed:
-            log.info(
-                "%s: removed %d item(s) — net value now $%+.2f",
-                label, len(removed), current_result.net_value_usd,
-            )
-            if _is_better(current_result, best, max_cart_usd):
-                best = current_result
-        removed_ids = {id(x) for x in removed}
-        kept = [x for x in candidates if id(x) not in removed_ids]
-        if kept:
-            log.info(
-                "%s: kept %d item(s) — net value doesn't improve by removing them "
-                "(shipping consolidation or already profitable)",
-                label, len(kept),
-            )
-            locked.update(id(x) for x in kept)
-
-    negative_candidates = [
-        x for x in current
-        if id(x) not in locked and x.buy_list_item.card_name not in forced_names
-        and x.estimated_margin < 0
-    ]
-    _run_phase2_pass("Phase 2a", negative_candidates)
-
-    marginal_candidates = [
-        x for x in current if id(x) not in locked and x.buy_list_item.card_name not in forced_names
-    ]
-    _run_phase2_pass("Phase 2b", marginal_candidates)
-
-    # Phase 3: Free-rider expansion — add cards from sellers already in the cart.
-    # Their shipping is already paid so any positive-margin card from that seller
-    # is pure upside. Try all candidates; each accepted item updates the cart.
-    if _run_expansion and _extra_pool and best is not None and max_cart_usd is not None:
-        existing_sellers = _sellers_in_cart(best)
-        in_cart_names = {item.buy_list_item.card_name for item in best.items}
-        free_riders = sorted(
-            _free_riders(_extra_pool, existing_sellers, in_cart_names),
-            key=lambda x: x.estimated_margin / x.estimated_price,
-            reverse=True,
-        )
-        if free_riders:
-            log.info(
-                "Phase 3: checking %d free-rider candidate(s) from %d existing seller(s)",
-                len(free_riders), len(existing_sellers),
-            )
-            best = try_add_items(
-                best, free_riders, client,
-                max_cart_usd=max_cart_usd,
-                optimizer_model=optimizer_model,
-                destination_country=destination_country,
-                exclude_preorder=exclude_preorder,
-                exclude_universes_beyond=exclude_ub,
-            )
-
-    # Phase 4: New-seller exploration — try adding the best-margin card from each
-    # new seller, then check for free riders from that seller before deciding to
-    # keep or reject the addition.
-    if _run_expansion and _extra_pool and best is not None and max_cart_usd is not None:
-        log.info("Phase 4: new-seller exploration (up to %d trial(s))", max_iterations)
-        best = try_expand_with_new_sellers(
-            best, _extra_pool, client,
-            max_cart_usd=max_cart_usd,
-            max_trials=max_iterations,
-            optimizer_model=optimizer_model,
-            destination_country=destination_country,
-            exclude_preorder=exclude_preorder,
-            exclude_universes_beyond=exclude_ub,
-        )
-
-    return best
-
-
-def try_add_items(
-    current: CartResult,
-    candidates: list[CartRequestItem],
-    client: ManaPoolClient,
-    max_cart_usd: float | None = None,
-    optimizer_model: str = "lowest_price",
-    destination_country: str = "US",
-    exclude_preorder: bool = False,
-    exclude_universes_beyond: bool = False,
-) -> CartResult:
-    """Try adding overflow items to an existing cart, keeping improvements.
-
-    Each candidate is tried; it is kept only when it strictly improves net_value_usd
-    AND the resulting total stays within max_cart_usd. Intended for the "free-rider"
-    case where candidates come from sellers already in the cart — their shipping is
-    already paid, so any positive-margin card from that seller is pure upside.
-
-    Candidates should be pre-filtered and pre-sorted by the caller (e.g. seller already
-    in cart, ordered by discount% descending). Returns at least current.
-
-    exclude_universes_beyond applies to the whole re-optimized cart, so find_best_cart
-    passes the same value its baseline used; standalone arbitrage callers leave it False.
-    """
-    best = current
-    for candidate in candidates:
-        trial_items = list(best.items) + [candidate]
-        try:
-            trial = _run_single(
-                trial_items, client,
-                model=optimizer_model,
-                destination=destination_country,
-                exclude_universes_beyond=exclude_universes_beyond,
-                exclude_preorder=exclude_preorder,
-            )
-        except ManaPool409Error:
-            log.debug(
-                "Free-rider %r not in optimizer index (409) — skipping",
-                candidate.buy_list_item.card_name,
-            )
-            continue
-        except Exception as exc:  # noqa: BLE001
-            log.debug("Free-rider %r skipped: %s", candidate.buy_list_item.card_name, exc)
-            continue
-
-        if max_cart_usd is not None and trial.total_usd > max_cart_usd:
-            log.debug(
-                "Free-rider %r skipped — total $%.2f > cap $%.2f",
-                candidate.buy_list_item.card_name, trial.total_usd, max_cart_usd,
-            )
-            continue
-
-        if trial.net_value_usd > best.net_value_usd:
-            log.info(
-                "Added free-rider %r (seller %r, est. margin $%.2f) — net $%.2f → $%.2f",
-                candidate.buy_list_item.card_name,
-                candidate.seller_id or "(scan seller unknown)",
-                candidate.estimated_margin,
-                best.net_value_usd,
-                trial.net_value_usd,
-            )
-            best = trial
-        else:
-            log.debug(
-                "Free-rider %r skipped — net $%.2f → $%.2f (no improvement)",
-                candidate.buy_list_item.card_name, best.net_value_usd, trial.net_value_usd,
-            )
-
-    return best
-
-
-def try_expand_with_new_sellers(
-    current: CartResult,
-    expansion_pool: list[CartRequestItem],
-    client: ManaPoolClient,
-    max_cart_usd: float | None = None,
-    max_trials: int = 5,
-    optimizer_model: str = "lowest_price",
-    destination_country: str = "US",
-    exclude_preorder: bool = False,
-    exclude_universes_beyond: bool = False,
-) -> CartResult:
-    """Try adding best-margin cards from sellers not yet in the cart.
-
-    For each candidate from a new seller (sorted by estimated_margin descending):
-    1. Add the candidate and run the optimizer.
-    2. Check for free riders from sellers newly introduced by this candidate,
-       adding them via try_add_items.
-    3. Accept the combined expansion if it improves net value within max_cart_usd.
-    4. Reject and try the next candidate otherwise.
-
-    Returns at least current. Makes at most max_trials optimizer calls for
-    new-seller probes (plus inner try_add_items calls per accepted candidate).
-    """
-    _run_kwargs = dict(
-        model=optimizer_model,
-        destination=destination_country,
-        exclude_universes_beyond=exclude_universes_beyond,
-        exclude_preorder=exclude_preorder,
-    )
-
-    best = current
-    pool = list(expansion_pool)
-
-    for _ in range(max_trials):
-        current_sellers = _sellers_in_cart(best)
-        in_cart_names = {item.buy_list_item.card_name for item in best.items}
-
-        new_candidates = sorted(
-            [x for x in pool
-             if x.buy_list_item.card_name not in in_cart_names
-             and (not x.seller_id or x.seller_id not in current_sellers)],
-            key=lambda x: x.estimated_margin / x.estimated_price,
-            reverse=True,
-        )
-        if not new_candidates:
-            break
-
-        candidate = new_candidates[0]
-        trial_items = list(best.items) + [candidate]
-
-        try:
-            trial = _run_single(trial_items, client, **_run_kwargs)
-        except ManaPool409Error:
-            log.debug(
-                "New-seller candidate %r not in optimizer index — skipping",
-                candidate.buy_list_item.card_name,
-            )
-            pool = [x for x in pool if x.buy_list_item.card_name != candidate.buy_list_item.card_name]
-            continue
-        except Exception as exc:  # noqa: BLE001
-            log.debug("New-seller candidate %r skipped: %s", candidate.buy_list_item.card_name, exc)
-            pool = [x for x in pool if x.buy_list_item.card_name != candidate.buy_list_item.card_name]
-            continue
-
-        trial_sellers = {x.seller_id for x in trial_items if x.seller_id}
-        new_sellers = trial_sellers - current_sellers
-        if new_sellers:
-            trial_in_cart = {x.buy_list_item.card_name for x in trial_items}
-            new_seller_riders = sorted(
-                _free_riders(pool, new_sellers, trial_in_cart),
-                key=lambda x: x.estimated_margin,
-                reverse=True,
-            )
-            if new_seller_riders:
-                trial = try_add_items(
-                    trial, new_seller_riders, client,
-                    max_cart_usd=max_cart_usd,
-                    optimizer_model=optimizer_model,
-                    destination_country=destination_country,
-                    exclude_preorder=exclude_preorder,
-                    exclude_universes_beyond=exclude_universes_beyond,
-                )
-
-        if _is_better(trial, best, max_cart_usd):
-            log.info(
-                "New-seller expansion: added %r (seller %r) — net $%.2f → $%.2f",
-                candidate.buy_list_item.card_name,
-                candidate.seller_id or "?",
-                best.net_value_usd,
-                trial.net_value_usd,
-            )
-            best = trial
-        else:
-            log.info(
-                "New-seller expansion: rejected %r — net would be $%.2f vs current $%.2f",
-                candidate.buy_list_item.card_name,
-                trial.net_value_usd,
-                best.net_value_usd,
-            )
-            pool = [x for x in pool if x.buy_list_item.card_name != candidate.buy_list_item.card_name]
-
-    return best
+    return _search(search, baseline, pool, forced_names, max_cart_usd)
