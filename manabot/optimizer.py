@@ -479,24 +479,42 @@ def _attach_actual_costs(result: CartResult, client: ManaPoolClient) -> None:
     result.item_costs = costs
 
 
-def cart_card_list(result: CartResult, client: ManaPoolClient) -> list[tuple[int, str]]:
-    """(quantity, card name) per card in the cart, from the optimizer's own lines: what
-    it actually selected, summed across listings. Names are ManaPool's, front face only
-    for two-faced cards (what card list importers expect). Lines whose listing can't
-    be looked up fall back to the inventory id, so nothing is silently dropped."""
-    lines = [l for l in result.raw_cart if l.get("inventory_id")]
-    ids = [l["inventory_id"] for l in lines]
-    names: dict[str, str] = {}
-    for i in range(0, len(ids), _INVENTORY_LOOKUP_BATCH):
-        for d in client.get_inventory_details(ids[i:i + _INVENTORY_LOOKUP_BATCH]):
-            name = (((d.get("product") or {}).get("single") or {}).get("name") or "").strip()
-            if d.get("id") and name:
-                names[d["id"]] = name.split(" // ")[0]
-    totals: dict[str, int] = {}
-    for line in lines:
-        name = names.get(line["inventory_id"], f"(inventory {line['inventory_id']})")
-        totals[name] = totals.get(name, 0) + int(line.get("quantity_selected") or 1)
-    return sorted(((q, n) for n, q in totals.items()), key=lambda t: t[1].casefold())
+def format_mass_entry(items: list[dict]) -> str:
+    """A plain 'quantity name' list, one card per line (e.g. "4 Lightning Bolt"): the
+    format ManaPool's Mass Entry box accepts, so a cart can be pasted straight in.
+
+    items are dicts with quantity, card_name, set_code and, for a buy list row pinned to
+    one printing, collector_number; those lines append ManaPool's "[SET] NUM" pin
+    (e.g. "4 Lightning Bolt [2X2] 133") so Mass Entry lands on that exact printing.
+    """
+    lines = []
+    for x in items:
+        line = f"{x['quantity']} {x['card_name']}"
+        if x.get("collector_number"):
+            line += f" [{x['set_code']}] {x['collector_number']}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def attach_pinned_printings(items_data: list[dict], cart_items: list, scryfall_client) -> None:
+    """Add `collector_number` to each items_data dict whose buy list row is pinned to one
+    scryfall_id printing. `set_code` is already that printing's set (matcher stage 1 only
+    returns listings with the pinned id), so only the number needs a live Scryfall lookup
+    (the oracle bulk file has one canonical printing per card, maybe not the pinned one).
+
+    Best-effort: a failed lookup leaves that line unpinned rather than failing the cart.
+    """
+    for data, x in zip(items_data, cart_items):
+        sid = x.buy_list_item.scryfall_id
+        if not sid:
+            continue
+        try:
+            number = scryfall_client.get_card_metadata(sid).get("collector_number")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not resolve collector number for pinned printing %s: %s", sid, e)
+            continue
+        if number:
+            data["collector_number"] = str(number)
 
 
 def _fee_rate(result: CartResult) -> float:

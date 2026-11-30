@@ -6,12 +6,12 @@ import responses as resp_mock
 from manabot.buylist import load_buylist
 from manabot.discord_bot import (
     _add_cards_sync,
-    _attach_pinned_printings,
     _mass_entry_kwargs,
     _parse_scryfall_id,
     _resolve_printing_id,
 )
 from manabot.models import BuyListItem, CartRequestItem, Condition, Finish
+from manabot.optimizer import attach_pinned_printings
 
 VALID_ID = "bd8fa327-dd41-4737-8f19-2cf5eb1f7cdd"
 SCRYFALL_BASE = "https://api.scryfall.com"
@@ -219,7 +219,7 @@ def test_attach_pinned_printings_resolves_collector_number_for_pinned_item():
     cart_items = [_cart_item(scryfall_id=VALID_ID)]
     client = _StubMetadataClient({VALID_ID: {"collector_number": "232"}})
 
-    _attach_pinned_printings(items_data, cart_items, client)
+    attach_pinned_printings(items_data, cart_items, client)
 
     assert items_data[0]["collector_number"] == "232"
 
@@ -229,7 +229,7 @@ def test_attach_pinned_printings_skips_unpinned_item():
     cart_items = [_cart_item(scryfall_id=None)]
     client = _StubMetadataClient({})
 
-    _attach_pinned_printings(items_data, cart_items, client)
+    attach_pinned_printings(items_data, cart_items, client)
 
     assert "collector_number" not in items_data[0]
 
@@ -239,7 +239,7 @@ def test_attach_pinned_printings_lookup_failure_leaves_item_unpinned():
     cart_items = [_cart_item(scryfall_id=VALID_ID)]
     client = _StubMetadataClient({})  # no entry for VALID_ID -> KeyError inside get_card_metadata
 
-    _attach_pinned_printings(items_data, cart_items, client)
+    attach_pinned_printings(items_data, cart_items, client)
 
     assert "collector_number" not in items_data[0]
 

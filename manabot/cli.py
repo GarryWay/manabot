@@ -288,8 +288,6 @@ def coalesce_buylist_cmd(ctx: click.Context, buylist_path_override: Path | None,
               help="Print optimizer payload; do not call the optimizer API.")
 @click.option("--arb-riders", is_flag=True, default=False,
               help="After optimizing, try adding arbitrage free-riders from sellers already in the cart.")
-@click.option("--list-out", type=click.Path(path_type=Path), default=None,
-              help="Also write the cart as 'qty name' lines (one card per line) to this file, and print it.")
 @click.option("--force-card", "force_cards", multiple=True, metavar="[QTY] NAME",
               help="Force a card from the buy list into the cart regardless of margin (repeatable). "
                    "Prefix a quantity to buy fewer/more than the buy list's target, e.g. '2 Mystic Gate'. "
@@ -313,7 +311,6 @@ def optimize(
     destination: str | None,
     dry_run: bool,
     arb_riders: bool,
-    list_out: Path | None,
     force_cards: tuple[str, ...],
     force_off_list: bool,
     force_condition: str,
@@ -518,16 +515,15 @@ def optimize(
     else:
         click.echo("\n  Warning: cart total exceeds buy list value budget.")
 
-    if list_out is not None:
-        try:
-            card_list = opt.cart_card_list(cart, client)
-        except Exception as e:  # noqa: BLE001 — the cart above is still valid
-            click.echo(f"\nCouldn't build the card list: {e}", err=True)
-        else:
-            text = "".join(f"{q} {n}\n" for q, n in card_list)
-            list_out.write_text(text, encoding="utf-8")
-            click.echo(f"\nCard list ({sum(q for q, _ in card_list)} cards) written to {list_out}:\n")
-            click.echo(text, nl=False)
+    # Same list the Discord bot posts, ready for ManaPool's Mass Entry box.
+    mass_entry = [
+        {"card_name": x.buy_list_item.card_name, "quantity": x.buy_list_item.target_quantity,
+         "set_code": x.set_code}
+        for x in cart.items
+    ]
+    opt.attach_pinned_printings(mass_entry, cart.items, scryfall_client)
+    click.echo("\nPaste into ManaPool's Mass Entry:\n")
+    click.echo(opt.format_mass_entry(mass_entry))
 
 
 @cli.command()

@@ -134,57 +134,15 @@ def _send_as_file_or_text(text: str, filename: str) -> tuple[str | None, discord
 
 
 def _mass_entry_kwargs(items: list[dict]) -> dict:
-    """Build followup.send kwargs for a plain 'quantity name' list, one card per line
-    (e.g. "4 Lightning Bolt") — the exact format ManaPool's own Mass Entry box accepts,
-    so the cart can be pasted straight in rather than retyped from the detailed
-    cost/set/margin breakdown. Deliberately omits price/margin: those are useful for
-    reviewing the decision here, but ManaPool's own Mass Entry only wants quantity +
-    name (+ an optional printing pin — see below).
+    """followup.send kwargs for the cart as a ManaPool Mass Entry list
+    (optimizer.format_mass_entry), without the price/margin breakdown."""
+    import manabot.optimizer as opt
 
-    When an item carries a `collector_number` (i.e. its buy list entry was pinned to
-    one exact scryfall_id printing, not just a card name — see /add-card's
-    scryfall_id / set_code+collector_number pinning), the line also appends
-    ManaPool's own "[SET] NUM" printing-pin syntax, e.g. "4 Lightning Bolt [2X2] 133",
-    so Mass Entry lands on that exact printing instead of substituting any
-    interchangeable one.
-    """
-    lines = []
-    for x in items:
-        line = f"{x['quantity']} {x['card_name']}"
-        number = x.get("collector_number")
-        if number:
-            line += f" [{x['set_code']}] {number}"
-        lines.append(line)
-    content, file = _send_as_file_or_text("\n".join(lines), "manapool_mass_entry.txt")
+    content, file = _send_as_file_or_text(opt.format_mass_entry(items), "manapool_mass_entry.txt")
     kw: dict = {"content": "**Paste into ManaPool's Mass Entry:**" + (f"\n{content}" if content else "")}
     if file is not None:
         kw["file"] = file
     return kw
-
-
-def _attach_pinned_printings(items_data: list[dict], cart_items: list, scryfall_client) -> None:
-    """Mutate items_data in place, adding a `collector_number` key to any item whose
-    buy list entry was pinned to one exact scryfall_id printing (not just a card name
-    — see /add-card's scryfall_id / set_code+collector_number pinning). `set_code` is
-    already that printing's own set (matcher stage 1 only returns listings sharing the
-    pinned scryfall_id), so only the collector number needs resolving here, via a live
-    Scryfall lookup — the cached oracle_cards bulk data only carries one "canonical"
-    printing per card, which wouldn't necessarily be the pinned one.
-
-    Best-effort: a lookup failure just leaves that item unpinned in the mass-entry
-    output rather than failing the whole cart.
-    """
-    for data, x in zip(items_data, cart_items):
-        sid = x.buy_list_item.scryfall_id
-        if not sid:
-            continue
-        try:
-            number = scryfall_client.get_card_metadata(sid).get("collector_number")
-        except Exception as e:
-            log.warning("Could not resolve collector number for pinned printing %s: %s", sid, e)
-            continue
-        if number:
-            data["collector_number"] = str(number)
 
 
 def _send_kwargs(
@@ -403,7 +361,7 @@ def _optimize_pipeline(
          "forced": x.buy_list_item.card_name in (forced_card_names or ())}
         for x in cart.items
     ]
-    _attach_pinned_printings(items_data, cart.items, scryfall_client)
+    opt.attach_pinned_printings(items_data, cart.items, scryfall_client)
     # With forced cards, judge the cart on the cards the optimizer chose: forced cards'
     # value and estimated cost are reported separately (see split_forced_value).
     forced_cost, net_value = opt.split_forced_value(cart, forced_card_names or frozenset())
@@ -479,7 +437,7 @@ def _arbitrage_pipeline(
          "discount_pct": (x.estimated_margin / x.buy_list_item.max_price_usd * 100) if x.buy_list_item.max_price_usd else 0}
         for x in cart.items
     ]
-    _attach_pinned_printings(items_data, cart.items, scryfall_client)
+    opt.attach_pinned_printings(items_data, cart.items, scryfall_client)
     return {
         "items": items_data, "candidate_count": len(candidates),
         "optimizer_calls": cart.optimizer_calls, "subtotal": cart.subtotal_usd, "shipping": cart.shipping_usd,
