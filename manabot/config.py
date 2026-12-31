@@ -32,6 +32,12 @@ class Config:
     arbitrage_min_market_price_usd: float = 2.00  # NM floor below this = skip card entirely
     arbitrage_min_liquidity_sales: float = 0.0    # min sales/30d to include in arb (0 = no filter)
     arbitrage_liquidity_lookback_days: int = 60   # days to count sales for liquidity
+    # Demand rules for arbitrage / arb riders (0 turns a rule off) — see arbitrage.DemandRules
+    arbitrage_max_edhrec_rank: int = 2000         # card must be in EDHREC's top N
+    arbitrage_min_printing_sales: int = 3         # copies of the printing+finish sold in the lookback
+    arbitrage_sales_lookback_days: int = 30
+    arbitrage_max_spike_pct: float = 50.0         # skip cards this far above their 60-day median market
+    arbitrage_max_drop_pct: float = 20.0          # skip cards whose market fell this much in 14 days
     pricer_race_to_bottom_threshold: float = 0.20  # low_price < trend × (1 - this) = race to bottom
     pricer_race_to_bottom_min_gap_usd: float = 0.10  # ...and trend - low_price must be at least this
     pricer_schedule_hour: int = 2             # hour (local time) for daily price update job
@@ -48,6 +54,16 @@ class Config:
     catalog_cache_path: Path = Path("data/manapool_catalog.json.gz")
     tcg_cache_dir: Path = Path("data/tcgtracking")
     # schedule_cron: str | None = None  # future: APScheduler cron expression
+
+
+# arbitrage: keys in config.yaml (and ARBITRAGE_<KEY> env vars) for the demand rules
+_ARBITRAGE_DEMAND_KEYS = {
+    "max_edhrec_rank": int,
+    "min_printing_sales": int,
+    "sales_lookback_days": int,
+    "max_spike_pct": float,
+    "max_drop_pct": float,
+}
 
 
 def load_config(config_path: Path | None = None) -> Config:
@@ -126,6 +142,9 @@ def load_config(config_path: Path | None = None) -> Config:
             base["arbitrage_min_liquidity_sales"] = float(arbitrage_cfg["min_liquidity_sales"])
         if "liquidity_lookback_days" in arbitrage_cfg:
             base["arbitrage_liquidity_lookback_days"] = int(arbitrage_cfg["liquidity_lookback_days"])
+        for key, cast in _ARBITRAGE_DEMAND_KEYS.items():
+            if key in arbitrage_cfg:
+                base[f"arbitrage_{key}"] = cast(arbitrage_cfg[key])
 
     # Environment variables override config.yaml
     if os.getenv("MANAPOOL_EMAIL"):
@@ -186,6 +205,10 @@ def load_config(config_path: Path | None = None) -> Config:
         base["arbitrage_min_liquidity_sales"] = float(os.environ["ARBITRAGE_MIN_LIQUIDITY_SALES"])
     if os.getenv("ARBITRAGE_LIQUIDITY_LOOKBACK_DAYS"):
         base["arbitrage_liquidity_lookback_days"] = int(os.environ["ARBITRAGE_LIQUIDITY_LOOKBACK_DAYS"])
+    for key, cast in _ARBITRAGE_DEMAND_KEYS.items():
+        env = f"ARBITRAGE_{key.upper()}"
+        if os.getenv(env):
+            base[f"arbitrage_{key}"] = cast(os.environ[env])
 
     email = base.get("manapool_email", "")
 
@@ -221,6 +244,7 @@ def load_config(config_path: Path | None = None) -> Config:
         arbitrage_min_market_price_usd=base.get("arbitrage_min_market_price_usd", 2.00),
         arbitrage_min_liquidity_sales=base.get("arbitrage_min_liquidity_sales", 0.0),
         arbitrage_liquidity_lookback_days=base.get("arbitrage_liquidity_lookback_days", 60),
+        **{f"arbitrage_{k}": base[f"arbitrage_{k}"] for k in _ARBITRAGE_DEMAND_KEYS if f"arbitrage_{k}" in base},
         pricer_race_to_bottom_threshold=base.get("pricer_race_to_bottom_threshold", 0.20),
         pricer_race_to_bottom_min_gap_usd=base.get("pricer_race_to_bottom_min_gap_usd", 0.10),
         pricer_schedule_hour=base.get("pricer_schedule_hour", 2),

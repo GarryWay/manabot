@@ -354,3 +354,137 @@ def test_listing_without_scryfall_id_excluded():
         min_discount_pct=10.0, min_quantity=5,
     )
     assert candidates == []
+
+
+def test_unplayable_set_excluded():
+    s = _mock_scryfall()
+    s.is_playable_set.return_value = False
+    assert find_candidates(_pair(), scryfall=s, min_discount_pct=10.0, min_quantity=1) == []
+
+
+# --- Demand rules (EDHREC popularity, archive sales and trend) ---
+
+from datetime import date, timedelta
+
+from manabot.arbitrage import DemandRules
+from manabot.forecast.history import init_history_db
+
+TODAY = date(2026, 12, 30)
+
+
+def _ranked_scryfall(rank):
+    s = _mock_scryfall()
+    s.edhrec_rank.return_value = rank
+    return s
+
+
+def _archive(tmp_path, *, sold=10, finish_id="NF", markets=None, days=30):
+    """A price history archive for Lightning Bolt (abc123): ``days`` daily market
+    rows (``markets`` oldest-first, cents, or a flat 200) and ``sold`` NM sales yesterday."""
+    path = tmp_path / "history.db"
+    conn = init_history_db(path)
+    conn.execute("INSERT INTO printings (scryfall_id, name, set_code) VALUES ('abc123', 'Lightning Bolt', 'M11')")
+    markets = markets or [200] * days
+    for i, cents in enumerate(markets):
+        as_of = (TODAY - timedelta(days=len(markets) - 1 - i)).isoformat()
+        conn.execute("INSERT INTO manapool_daily (printing_id, as_of, market_cents) VALUES (1, ?, ?)", (as_of, cents))
+        conn.execute("INSERT INTO ingest_runs VALUES ('manapool', ?, ?, 1, 0)", (as_of, as_of))
+    for n in range(sold):
+        conn.execute("INSERT INTO manapool_sales VALUES (1, 'NM', ?, 'EN', ?, 150, 1)",
+                     (finish_id, f"{(TODAY - timedelta(days=1)).isoformat()}T12:00:{n:02d}Z"))
+    conn.commit()
+    conn.close()
+    return path
+
+
+_RANK_ONLY = DemandRules(max_edhrec_rank=2000, min_printing_sales=None, max_spike_pct=None, max_drop_pct=None)
+
+
+def test_demand_keeps_popular_card():
+    c = find_candidates(_pair(), scryfall=_ranked_scryfall(150), min_discount_pct=10.0, min_quantity=1,
+                        demand=_RANK_ONLY)
+    assert len(c) == 1 and c[0].edhrec_rank == 150
+
+
+@pytest.mark.parametrize("rank", [2001, None])
+def test_demand_drops_unpopular_or_unranked_card(rank):
+    assert find_candidates(_pair(), scryfall=_ranked_scryfall(rank), min_discount_pct=10.0, min_quantity=1,
+                           demand=_RANK_ONLY) == []
+
+
+def test_demand_rank_rule_skipped_without_scryfall():
+    assert len(find_candidates(_pair(), min_discount_pct=10.0, min_quantity=1, demand=_RANK_ONLY)) == 1
+
+
+def _run(tmp_path, rules, listings=None, **archive):
+    return find_candidates(listings or _pair(), scryfall=_ranked_scryfall(100), min_discount_pct=10.0,
+                           min_quantity=1, demand=rules, history_db_path=_archive(tmp_path, **archive),
+                           today=TODAY)
+
+
+def test_demand_printing_sales_rule(tmp_path):
+    rules = DemandRules(min_printing_sales=3, max_spike_pct=None, max_drop_pct=None)
+    kept = _run(tmp_path, rules, sold=3)
+    assert len(kept) == 1 and kept[0].printing_sales == 3
+    (tmp_path / "history.db").unlink()
+    assert _run(tmp_path, rules, sold=2) == []
+
+
+def test_demand_sales_counted_per_finish(tmp_path):
+    rules = DemandRules(min_printing_sales=3, max_spike_pct=None, max_drop_pct=None)
+    # Nonfoil candidate, but only foil copies sold.
+    assert _run(tmp_path, rules, sold=5, finish_id="FO") == []
+
+
+def test_demand_etched_sales_count_for_foil_listings(tmp_path):
+    rules = DemandRules(min_printing_sales=3, max_spike_pct=None, max_drop_pct=None)
+    foil = _pair(finish=Finish.FOIL)
+    assert len(_run(tmp_path, rules, listings=foil, sold=3, finish_id="ET")) == 1
+
+
+def test_demand_skips_spiking_card(tmp_path):
+    rules = DemandRules(min_printing_sales=None, max_spike_pct=50.0, max_drop_pct=None)
+    # Flat $2 for 50 days, then $4 for the last 10: latest is 100% over the median.
+    assert _run(tmp_path, rules, markets=[200] * 50 + [400] * 10) == []
+    (tmp_path / "history.db").unlink()
+    kept = _run(tmp_path, rules, markets=[200] * 50 + [260] * 10)  # +30%: fine
+    assert len(kept) == 1
+
+
+def test_demand_skips_falling_card(tmp_path):
+    rules = DemandRules(min_printing_sales=None, max_spike_pct=None, max_drop_pct=20.0)
+    # $3 until two weeks ago, $2 since: -33% over 14 days.
+    assert _run(tmp_path, rules, markets=[300] * 30 + [200] * 14) == []
+    (tmp_path / "history.db").unlink()
+    kept = _run(tmp_path, rules, markets=[220] * 30 + [200] * 14)  # -9%: fine
+    assert len(kept) == 1 and kept[0].market_change_pct == pytest.approx(-9.09, abs=0.01)
+
+
+def test_demand_trend_needs_enough_history(tmp_path):
+    rules = DemandRules(min_printing_sales=None, max_spike_pct=50.0, max_drop_pct=20.0)
+    # Only 10 archived days: too few to judge, so the card is kept despite the jump.
+    assert len(_run(tmp_path, rules, markets=[100] * 5 + [400] * 5)) == 1
+
+
+def test_demand_archive_rules_skipped_when_archive_stale(tmp_path):
+    rules = DemandRules(min_printing_sales=3)
+    path = _archive(tmp_path, sold=0)
+    stale_today = TODAY + timedelta(days=10)
+    kept = find_candidates(_pair(), scryfall=_ranked_scryfall(100), min_discount_pct=10.0, min_quantity=1,
+                           demand=rules, history_db_path=path, today=stale_today)
+    assert len(kept) == 1
+
+
+def test_demand_archive_rules_skipped_when_archive_missing(tmp_path):
+    kept = find_candidates(_pair(), scryfall=_ranked_scryfall(100), min_discount_pct=10.0, min_quantity=1,
+                           demand=DemandRules(), history_db_path=tmp_path / "none.db", today=TODAY)
+    assert len(kept) == 1
+
+
+def test_demand_rules_from_config_zero_disables():
+    from manabot.arbitrage import demand_rules
+    cfg = MagicMock(arbitrage_max_edhrec_rank=0, arbitrage_min_printing_sales=5,
+                    arbitrage_sales_lookback_days=14, arbitrage_max_spike_pct=0.0, arbitrage_max_drop_pct=25.0)
+    r = demand_rules(cfg)
+    assert (r.max_edhrec_rank, r.min_printing_sales, r.sales_lookback_days, r.max_spike_pct, r.max_drop_pct) \
+        == (None, 5, 14, None, 25.0)

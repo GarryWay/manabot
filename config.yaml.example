@@ -30,6 +30,15 @@ pricer:
   cross_market_max_mp_qty: 4     # ...or with at most this many competing ManaPool copies
   bounds_report_pct: 0.15        # report sell-rule listings priced this far outside min/max
 
+arbitrage:
+  # Which below-market cards /arbitrage and optimize arb riders consider worth flipping.
+  # 0 turns a rule off. The sales and trend rules read the price history archive.
+  max_edhrec_rank: 2000      # card must be in EDHREC's top N (popular = resells easily)
+  min_printing_sales: 3      # the exact printing+finish sold at least this many on ManaPool...
+  sales_lookback_days: 30    # ...in this many days
+  max_spike_pct: 50          # skip cards whose market is this far above their 60-day median
+  max_drop_pct: 20           # skip cards whose market fell this much in the last 14 days
+
 # Future (not yet active):
 # schedule:
 #   cron: "0 8 * * *"  # daily at 8am — requires apscheduler

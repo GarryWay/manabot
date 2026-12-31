@@ -442,6 +442,8 @@ def optimize(
             min_discount_pct=10.0,
             min_quantity=20,
             min_market_price_usd=config.arbitrage_min_market_price_usd,
+            demand=arb_mod.demand_rules(config),
+            history_db_path=config.history_db_path,
         )
         if arb_cands:
             arb_results = arb_mod.candidates_to_match_results(arb_cands)
@@ -627,6 +629,8 @@ def arbitrage(
         catalog_records=catalog_records,
         min_liquidity_sales=effective_min_liquidity,
         liquidity_lookback_days=config.arbitrage_liquidity_lookback_days,
+        demand=arb.demand_rules(config),
+        history_db_path=config.history_db_path,
     )
 
     if not candidates:

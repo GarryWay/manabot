@@ -436,3 +436,20 @@ def test_canonical_name_ignores_tokens(tmp_path):
 
 def test_canonical_name_without_file_is_none(tmp_path):
     assert ScryfallBulk(tmp_path / "missing.json").canonical_name("Lightning Bolt") is None
+
+
+def test_edhrec_rank_by_name_and_front_face(tmp_path):
+    cards = [
+        {"name": "Sol Ring", "layout": "normal", "edhrec_rank": 1},
+        {"name": "Fell the Profane // Fell Mire", "layout": "modal_dfc", "edhrec_rank": 204},
+        {"name": "Bind // Liberate", "layout": "split", "edhrec_rank": 9000},
+        {"name": "Bind", "layout": "normal", "edhrec_rank": 4000},
+        {"name": "Unranked Card", "layout": "normal"},
+    ]
+    bulk = ScryfallBulk(_write_bulk(cards, tmp_path))
+    assert bulk.edhrec_rank("sol ring") == 1
+    assert bulk.edhrec_rank("Fell the Profane") == 204
+    assert bulk.edhrec_rank("Fell the Profane // Fell Mire") == 204
+    assert bulk.edhrec_rank("Bind") == 4000
+    assert bulk.edhrec_rank("Unranked Card") is None
+    assert bulk.edhrec_rank("Not A Card") is None

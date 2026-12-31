@@ -142,5 +142,5 @@ printing,<scryfall_id>,sell,,,2026-12-15,"short-term spike, move it"
 | 1 | Universe, features, M0/M1, backtest harness | backtest report | after ~4–8 weeks of archive |
 | 2 | Overrides file + shadow mode (forecasts and would-be decisions logged only) | ~4–6 weeks shadow | |
 | 3 | Pricer NPV reservation price, tight caps | positive decision backtest | |
-| 4 | Arbitrage valuation + optimizer buy-timing flags | Phase 3 stable | |
+| 4 | Arbitrage valuation + optimizer buy-timing flags | Phase 3 stable | interim rules live (2026-12-30): EDHREC popularity, printing sales, spike/drop guards — `arbitrage.DemandRules` |
 | 5 | M2/M3 | beats M1 walk-forward | ~6+ months of archive |

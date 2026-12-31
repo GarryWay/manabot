@@ -226,6 +226,8 @@ class ScryfallBulk:
         self._set_release_dates: dict[str, date] = {}
         # set_code (lowered) → Scryfall set_type string
         self._set_types: dict[str, str] = {}
+        # lower name -> EDHREC popularity rank (1 = most played; DFC front-face aliases too)
+        self._edhrec: dict[str, int] = {}
         self._loaded = False
 
     def _ensure_loaded(self) -> None:
@@ -270,6 +272,12 @@ class ScryfallBulk:
                 front = name.split(" // ")[0].lower()
                 if front not in self._data:
                     self._data[front] = entry
+
+            rank = card.get("edhrec_rank")
+            if isinstance(rank, int) and layout not in _TOKEN_LAYOUTS:
+                self._edhrec[key] = rank
+                if " // " in name:
+                    self._edhrec.setdefault(name.split(" // ")[0].lower(), rank)
 
             if layout in _TOKEN_LAYOUTS:
                 self._token_names.add(key)
@@ -344,6 +352,17 @@ class ScryfallBulk:
         self._ensure_loaded()
         set_type = self._set_types.get(set_code.lower(), "")
         return set_type not in _NON_PLAYABLE_SET_TYPES
+
+    def edhrec_rank(self, card_name: str) -> Optional[int]:
+        """EDHREC popularity rank (1 = in the most Commander decks), or None if unranked.
+
+        A proxy for how easily a card resells: top-ranked cards are in many decks."""
+        self._ensure_loaded()
+        key = card_name.lower()
+        rank = self._edhrec.get(key)
+        if rank is None and " // " in key:
+            rank = self._edhrec.get(key.split(" // ")[0])
+        return rank
 
     def get_market_price(self, card_name: str, foil: bool = False) -> Optional[float]:
         """Return TCGPlayer market price from Scryfall for this card."""

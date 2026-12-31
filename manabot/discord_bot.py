@@ -333,6 +333,7 @@ def _optimize_pipeline(
             listings, scryfall=scryfall_bulk if scryfall_bulk.available else None,
             min_discount_pct=10.0, min_quantity=20,
             min_market_price_usd=config.arbitrage_min_market_price_usd,
+            demand=arb.demand_rules(config), history_db_path=config.history_db_path,
         )
         if arb_candidates:
             arb_results = arb.candidates_to_match_results(arb_candidates)
@@ -397,6 +398,7 @@ def _arbitrage_pipeline(
         listings, scryfall=scryfall if scryfall.available else None,
         min_discount_pct=min_discount_pct, min_quantity=min_quantity,
         min_market_price_usd=config.arbitrage_min_market_price_usd,
+        demand=arb.demand_rules(config), history_db_path=config.history_db_path,
     )
     if not candidates:
         return {"error": f"No arbitrage candidates (≥{min_discount_pct:.0f}% below market)"}
