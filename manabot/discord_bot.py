@@ -1052,22 +1052,21 @@ def create_bot(config: Config) -> _ManabotClient:
     )
     @app_commands.describe(
         cards=(
-            "Comma-separated card names to remove (removes all copies FIFO). "
-            "Leave blank to use quantities from the most recent /optimize or /arbitrage run."
+            "Comma-separated cards, e.g. 2 Snap, 1 \"Gregor, Shrewd Magistrate\" "
+            "(no quantity = all copies). Blank = the last /optimize or /arbitrage cart."
         ),
     )
     async def cmd_mark_purchased(interaction: discord.Interaction, cards: str = "") -> None:
-        from manabot.buylist import remove_purchases_fifo
+        from manabot.buylist import parse_purchase_list, remove_purchases_fifo
 
         # Defer before any file I/O — even a small JSON read can add up with
         # other commands doing blocking work on the same event loop.
         await interaction.response.defer()
 
         if cards.strip():
-            # Manual list — remove all copies of each named card, FIFO
-            purchases: list[tuple[str, int]] = [
-                (n.strip(), -1) for n in cards.split(",") if n.strip()
-            ]
+            # Manual list — "2 Snap, 1 \"Gregor, Shrewd Magistrate\"", consumed FIFO;
+            # a name without a quantity removes every copy.
+            purchases: list[tuple[str, int]] = parse_purchase_list(cards)
         else:
             last = await asyncio.to_thread(_load_last_cart, bot.config)
             if last is None:
@@ -1079,9 +1078,10 @@ def create_bot(config: Config) -> _ManabotClient:
             # Use exact quantities from the last cart, consuming FIFO
             purchases = [(item["card_name"], item["quantity"]) for item in last]
 
+        unmatched: list[str] = []
         try:
             affected = await asyncio.to_thread(
-                remove_purchases_fifo, bot.config.buylist_path, purchases
+                remove_purchases_fifo, bot.config.buylist_path, purchases, None, unmatched
             )
         except Exception as e:
             log.exception("mark-purchased error")
@@ -1122,6 +1122,12 @@ def create_bot(config: Config) -> _ManabotClient:
             + "\n".join(f"  • {l}" for l in lines[:30])
             + (f"\n  ... and {len(lines) - 30} more" if len(lines) > 30 else "")
         )
+        if unmatched:
+            summary += (
+                f"\n\nNot on the buy list ({len(unmatched)}): "
+                + ", ".join(unmatched[:20])
+                + (f" ... and {len(unmatched) - 20} more" if len(unmatched) > 20 else "")
+            )
 
         # Ping each Discord user whose entries were affected (once per unique uid).
         # Tags are stored as "user:Name,uid:SNOWFLAKE" — extract both for the message
@@ -1147,9 +1153,12 @@ def create_bot(config: Config) -> _ManabotClient:
                     mention_parts.append(member.mention)
                 else:
                     mention_parts.append(f"<@{uid}> ({name})")
-            summary += f"\n\nFYI {' '.join(mention_parts)} — your cards have been purchased."
+            pings = f"\n\nFYI {' '.join(mention_parts)} — your cards have been purchased."
+        else:
+            pings = ""
 
-        await interaction.followup.send(summary[:2000])
+        # Truncate the card list, never the pings.
+        await interaction.followup.send(summary[: 2000 - len(pings)] + pings)
 
     # ── /remove-card ──────────────────────────────────────────────────────────
 

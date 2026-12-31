@@ -9,6 +9,7 @@ from manabot.buylist import (
     append_to_buylist,
     remove_from_buylist,
     remove_purchases_fifo,
+    parse_purchase_list,
     edit_buylist_entry,
     coalesce_buylist,
     validate_and_fix_names,
@@ -231,6 +232,34 @@ def test_remove_nonexistent_returns_zero(tmp_path):
 
 def test_remove_on_missing_file_returns_zero(tmp_path):
     assert remove_from_buylist(tmp_path / "none.csv", ["Lightning Bolt"]) == 0
+
+
+# ── parse_purchase_list ───────────────────────────────────────────────────────
+
+def test_parse_purchase_list_quantities_and_quoted_commas():
+    text = ('1 Grand Arbiter Augustin IV, 1 "Chiss-Goria, Forge Tyrant", 2 Gleaming Bastion, '
+            '1 Hengegate Pathway // Mistgate Pathway, 3x Liquimetal Torque, 1 Olórin\'s Searing Light')
+    assert parse_purchase_list(text) == [
+        ("Grand Arbiter Augustin IV", 1),
+        ("Chiss-Goria, Forge Tyrant", 1),
+        ("Gleaming Bastion", 2),
+        ("Hengegate Pathway // Mistgate Pathway", 1),
+        ("Liquimetal Torque", 3),
+        ("Olórin's Searing Light", 1),
+    ]
+
+
+def test_parse_purchase_list_unquoted_comma_joins_previous_name():
+    assert parse_purchase_list("1 Gregor, Shrewd Magistrate, 2 Snap") == [
+        ("Gregor, Shrewd Magistrate", 1),
+        ("Snap", 2),
+    ]
+
+
+def test_parse_purchase_list_without_quantities_removes_all():
+    assert parse_purchase_list("Sol Ring, Snap\nBrainstorm,") == [
+        ("Sol Ring", -1), ("Snap", -1), ("Brainstorm", -1),
+    ]
 
 
 # ── remove_purchases_fifo ─────────────────────────────────────────────────────
@@ -855,3 +884,30 @@ def test_validate_and_fix_names_only_rewrites_when_something_changed(tmp_path):
 
     assert validate_and_fix_names(path, client) == []
     assert path.read_bytes() == before
+
+
+
+def test_fifo_matches_accents_punctuation_and_faces(tmp_path):
+    path = tmp_path / "bl.csv"
+    append_to_buylist(path, _make_item(card_name="Hengegate Pathway", target_quantity=3))
+    append_to_buylist(path, _make_item(card_name="Charred Foyer // Warped Space", target_quantity=1))
+    append_to_buylist(path, _make_item(card_name="Olorin's Searing Light", target_quantity=1))
+    append_to_buylist(path, _make_item(card_name="Gregor, Shrewd Magistrate", target_quantity=1))
+    unmatched: list[str] = []
+    affected = remove_purchases_fifo(path, [
+        ("Hengegate Pathway // Mistgate Pathway", 1),
+        ("Charred Foyer", 1),
+        ("Olórin's Searing Light", 1),
+        ("gregor shrewd magistrate", 1),
+        ("Snap", 1),
+    ], unmatched=unmatched)
+    assert len(affected) == 4
+    assert unmatched == ["Snap"]
+    remaining = load_buylist(path)
+    assert [(i.card_name, i.target_quantity) for i in remaining] == [("Hengegate Pathway", 2)]
+
+
+def test_fifo_unmatched_when_file_missing(tmp_path):
+    unmatched: list[str] = []
+    assert remove_purchases_fifo(tmp_path / "none.csv", [("Snap", 1)], unmatched=unmatched) == []
+    assert unmatched == ["Snap"]

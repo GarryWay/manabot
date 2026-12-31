@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
@@ -84,10 +85,65 @@ def _row_has_uid(row: dict[str, str], uid: str) -> bool:
     return f"uid:{uid}" in [t.strip() for t in (row.get("tags") or "").split(",")]
 
 
+_PURCHASE_QTY_RE = re.compile(r"^(\d+)x?\s+(.+)$", re.IGNORECASE)
+
+
+def parse_purchase_list(text: str) -> list[tuple[str, int]]:
+    """Parse a pasted purchase list into (card_name, quantity) pairs.
+
+    Entries are separated by commas or newlines, each optionally prefixed with a
+    quantity ("2 Gleaming Bastion", "2x Gleaming Bastion"); an entry without one
+    gets -1 (remove every copy). Names containing commas can be double-quoted,
+    CSV-style, as ManaPool's order lists do: 1 "Gregor, Shrewd Magistrate".
+    When the list starts with a quantity, a later piece without one is taken
+    as the rest of the previous name, so an unquoted
+    "1 Gregor, Shrewd Magistrate, 2 Snap" still parses.
+    """
+    # Split on commas/newlines outside double quotes. Not csv.reader: in
+    # 1 "Gregor, Shrewd Magistrate" the quote follows the quantity, and csv only
+    # honours a quote at the start of a field.
+    pieces: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    for ch in text:
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch in ",\r\n" and not in_quotes:
+            pieces.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    pieces.append("".join(current))
+
+    entries: list[list] = []  # [name, qty]
+    quantity_style = False
+    for raw in (p.strip() for p in pieces):
+        if not raw:
+            continue
+        m = _PURCHASE_QTY_RE.match(raw)
+        if m and int(m.group(1)) > 0:
+            name, qty = m.group(2).strip(), int(m.group(1))
+            if not entries:
+                quantity_style = True
+        elif quantity_style and entries:
+            entries[-1][0] = f"{entries[-1][0]}, {raw}"
+            continue
+        else:
+            name, qty = raw, -1
+        entries.append([name, qty])
+    return [(name.replace('"', "").strip(), qty) for name, qty in entries]
+
+
+def _purchase_keys(name: str) -> tuple[str, str]:
+    """(full, front-face) match keys for a card name."""
+    return _normalize_name(name), _normalize_name(name.split("//")[0])
+
+
 def remove_purchases_fifo(
     path: Path,
     purchases: list[tuple[str, int]],
     uid: str | None = None,
+    unmatched: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """Remove purchased quantities from the buylist using FIFO order.
 
@@ -98,22 +154,36 @@ def remove_purchases_fifo(
     uid: if given, only rows tagged 'uid:<uid>' are eligible for removal.
         Non-matching rows for the same card name are left in place.
 
+    Names match ignoring case, accents and punctuation; a two-faced card matches
+    whether the row or the purchase names one face or both.
+
+    unmatched: if given, the purchase names that matched no row are appended.
+
     Returns snapshots of every row that was fully removed or quantity-decremented,
     each augmented with a 'qty_purchased' key (str) showing how many units were
     consumed from that row. Callers can inspect the 'tags' field of returned rows
     to identify which Discord users should be notified.
     """
     if not path.exists():
+        if unmatched is not None:
+            unmatched.extend(dict.fromkeys(n.strip() for n, _ in purchases))
         return []
 
-    # Build purchase_map: lower_name -> qty_remaining (-1 = remove all)
+    # Build purchase_map: match key -> qty_remaining (-1 = remove all)
     purchase_map: dict[str, int] = {}
+    display: dict[str, str] = {}      # key -> name as given
+    front_alias: dict[str, str] = {}  # front-face key -> full key, for "A // B" purchases
     for name, qty in purchases:
-        lower = name.strip().lower()
-        if qty == -1 or purchase_map.get(lower) == -1:
-            purchase_map[lower] = -1
+        key, front = _purchase_keys(name)
+        if not key:
+            continue
+        display.setdefault(key, name.strip())
+        if front != key:
+            front_alias.setdefault(front, key)
+        if qty == -1 or purchase_map.get(key) == -1:
+            purchase_map[key] = -1
         else:
-            purchase_map[lower] = purchase_map.get(lower, 0) + qty
+            purchase_map[key] = purchase_map.get(key, 0) + qty
 
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
@@ -122,10 +192,18 @@ def remove_purchases_fifo(
 
     affected: list[dict[str, str]] = []
     new_rows: list[dict[str, str]] = []
+    matched: set[str] = set()
+
+    def _lookup(row_name: str) -> str | None:
+        full, front = _purchase_keys(row_name)
+        for key in (full, front, front_alias.get(full), front_alias.get(front)):
+            if key and key in purchase_map:
+                return key
+        return None
 
     for row in rows:
-        lower_name = row.get("card_name", "").strip().lower()
-        if lower_name not in purchase_map:
+        lower_name = _lookup(row.get("card_name", ""))
+        if lower_name is None:
             new_rows.append(row)
             continue
 
@@ -134,6 +212,7 @@ def remove_purchases_fifo(
             new_rows.append(row)
             continue
 
+        matched.add(lower_name)
         qty_remaining = purchase_map[lower_name]
         try:
             row_qty = max(1, int(row.get("target_quantity", "1") or "1"))
@@ -171,6 +250,8 @@ def remove_purchases_fifo(
             writer.writeheader()
             writer.writerows(new_rows)
 
+    if unmatched is not None:
+        unmatched.extend(name for key, name in display.items() if key not in matched)
     return affected
 
 

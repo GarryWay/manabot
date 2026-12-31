@@ -157,7 +157,7 @@ Or via `setup_bot.py` — it registers a startup service automatically (systemd 
 | `/buylist` | `tag` (optional) | Show the current buy list; filter by tag to see only your cards (e.g. `user:Garrett`) |
 | `/remove-card` | `card_name`, `force` | Remove an entry you added; `force=True` lets you remove anyone's entry |
 | `/edit-card` | `card_name`, `quantity`, `max_price`, `condition`, `set_code`, `foil`, `force` | Edit an existing entry — quantity, price, condition, or set restriction |
-| `/mark-purchased` | `cards` (optional) | Mark cards as purchased and remove them from the buylist; automatically pings each Discord user whose cards were fulfilled |
+| `/mark-purchased` | `cards` (optional) | Mark cards as purchased and remove them from the buylist; automatically pings each Discord user whose cards were fulfilled. `cards` takes a pasted order list like `2 Snap, 1 "Gregor, Shrewd Magistrate"` (no quantity = every copy) and reports names not on the buy list |
 
 ---
 
