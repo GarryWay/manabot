@@ -288,6 +288,9 @@ def coalesce_buylist_cmd(ctx: click.Context, buylist_path_override: Path | None,
               help="Print optimizer payload; do not call the optimizer API.")
 @click.option("--arb-riders", is_flag=True, default=False,
               help="After optimizing, try adding arbitrage free-riders from sellers already in the cart.")
+@click.option("--arb-margin-pct", type=float, default=None,
+              help="Arb riders must be at least X% below market (default: config "
+                   "optimizer.arb_margin_pct, 10). Separate from --margin-pct, which applies to buy list cards.")
 @click.option("--force-card", "force_cards", multiple=True, metavar="[QTY] NAME",
               help="Force a card from the buy list into the cart regardless of margin (repeatable). "
                    "Prefix a quantity to buy fewer/more than the buy list's target, e.g. '2 Mystic Gate'. "
@@ -311,6 +314,7 @@ def optimize(
     destination: str | None,
     dry_run: bool,
     arb_riders: bool,
+    arb_margin_pct: float | None,
     force_cards: tuple[str, ...],
     force_off_list: bool,
     force_condition: str,
@@ -436,10 +440,13 @@ def optimize(
         import manabot.arbitrage as arb_mod
         from manabot.api.scryfall_bulk import ScryfallBulk as _SBulk
         _sb = _SBulk()
+        effective_arb_margin = (
+            arb_margin_pct if arb_margin_pct is not None else config.optimizer_arb_margin_pct
+        )
         arb_cands = arb_mod.find_candidates(
             listings,
             scryfall=_sb if _sb.available else None,
-            min_discount_pct=10.0,
+            min_discount_pct=effective_arb_margin,
             min_quantity=20,
             min_market_price_usd=config.arbitrage_min_market_price_usd,
             demand=arb_mod.demand_rules(config),
@@ -449,7 +456,8 @@ def optimize(
             arb_results = arb_mod.candidates_to_match_results(arb_cands)
             arb_expansion = opt.build_request_items(arb_results, over_budget_pct=0.0)
             click.echo(
-                f"\nArbitrage expansion pool: {len(arb_expansion)} candidate(s) for free-rider/new-seller fill."
+                f"\nArbitrage expansion pool: {len(arb_expansion)} candidate(s) for free-rider/new-seller fill "
+                f"(≥{effective_arb_margin:.0f}% below market)."
             )
 
     effective_forced = forced_names or None

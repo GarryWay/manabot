@@ -20,6 +20,7 @@ Commands
 
 Parameters of note:
   /optimize margin_pct     — require cards to be X% below max price (replaces over_budget_pct)
+  /optimize arb_margin_pct — arb riders must be X% below market (config optimizer.arb_margin_pct, 10)
   /optimize target_cart_usd — initial budget before free-rider expansion
   /optimize|/arbitrage — each run spends up to ManaPool's 30 optimizer calls/hour
 
@@ -280,6 +281,7 @@ def _optimize_pipeline(
     forced_quantities: dict[str, int] | None = None,
     force_off_list: bool = False,
     force_condition: str = "MP",
+    arb_margin_pct: float | None = None,
 ) -> dict:
     from manabot.buylist import load_buylist
     from manabot.api.manapool import ManaPoolClient
@@ -331,7 +333,8 @@ def _optimize_pipeline(
         import manabot.arbitrage as arb
         arb_candidates = arb.find_candidates(
             listings, scryfall=scryfall_bulk if scryfall_bulk.available else None,
-            min_discount_pct=10.0, min_quantity=20,
+            min_discount_pct=arb_margin_pct if arb_margin_pct is not None else config.optimizer_arb_margin_pct,
+            min_quantity=20,
             min_market_price_usd=config.arbitrage_min_market_price_usd,
             demand=arb.demand_rules(config), history_db_path=config.history_db_path,
         )
@@ -719,6 +722,7 @@ def create_bot(config: Config) -> _ManabotClient:
         target_cart_usd="Build to this subtotal first, then look for free-rider opportunities (0 = no target)",
         max_cart_usd="Hard spending cap in USD (0 = no cap)",
         arb_riders="Pad cart with arbitrage free-riders from existing sellers",
+        arb_margin_pct="Arb riders must be at least X% below market (blank = config default, 10)",
         exclude_preorder="Exclude pre-order listings (default True)",
         force_cards="Pipe-separated cards to force in; prefix a qty to override the buy list (e.g. 2 Bolt|Sol Ring)",
         force_off_list="Allow forced cards that aren't on the buy list (any printing/finish)",
@@ -733,6 +737,7 @@ def create_bot(config: Config) -> _ManabotClient:
         target_cart_usd: float = 0.0,
         max_cart_usd: float = 0.0,
         arb_riders: bool = False,
+        arb_margin_pct: float | None = None,
         exclude_preorder: bool = True,
         force_cards: str = "",
         force_off_list: bool = False,
@@ -750,6 +755,7 @@ def create_bot(config: Config) -> _ManabotClient:
             data = await asyncio.to_thread(
                 _optimize_pipeline, bot.config, over_budget_pct, max_cart, arb_riders, exclude_preorder,
                 forced_names or None, target_cart, forced_qty or None, force_off_list, force_condition,
+                arb_margin_pct,
             )
         except Exception as e:
             log.exception("optimize pipeline error")

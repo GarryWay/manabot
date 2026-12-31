@@ -263,3 +263,45 @@ def test_optimize_pipeline_blocks_forced_card_not_on_buylist(tmp_path: Path):
     assert "Sol Ring" in data["blocked"]
     assert "Mystic Gate" not in data["blocked"]
     assert "force_off_list" in data["blocked"]
+
+
+@pytest.mark.parametrize("arb_margin, expected", [(None, 10.0), (25.0, 25.0)])
+def test_optimize_pipeline_arb_margin_separate_from_buylist_margin(tmp_path, monkeypatch, arb_margin, expected):
+    """Arb riders use arb_margin_pct (else config.optimizer_arb_margin_pct); the buy
+    list keeps its own over_budget_pct."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import manabot.arbitrage as arb
+    import manabot.optimizer as opt
+    import manabot.discord_bot as bot_mod
+
+    seen: dict = {}
+    monkeypatch.setattr("manabot.buylist.load_buylist", lambda p: [])
+    monkeypatch.setattr("manabot.api.manapool.ManaPoolClient", MagicMock())
+    monkeypatch.setattr("manabot.api.scryfall.ScryfallClient", MagicMock())
+    monkeypatch.setattr("manabot.api.scryfall_bulk.ScryfallBulk", MagicMock())
+    monkeypatch.setattr("manabot.matcher.match", lambda *a, **k: [])
+    monkeypatch.setattr(bot_mod, "load_token_scryfall_ids", lambda p: set(), raising=False)
+    monkeypatch.setattr("manabot.api.scryfall_bulk.load_token_scryfall_ids", lambda p: set())
+
+    def fake_build(results, over_budget_pct=0.0, **k):
+        seen.setdefault("over_budget", []).append(over_budget_pct)
+        return [object()]
+    monkeypatch.setattr(opt, "build_request_items", fake_build)
+    monkeypatch.setattr(opt, "find_best_cart", lambda *a, **k: None)
+
+    def fake_candidates(listings, **k):
+        seen["min_discount_pct"] = k["min_discount_pct"]
+        return []
+    monkeypatch.setattr(arb, "find_candidates", fake_candidates)
+    monkeypatch.setattr(arb, "demand_rules", lambda c: None)
+
+    config = SimpleNamespace(
+        buylist_path=tmp_path / "b.csv", manapool_email="e", manapool_token="t", use_bulk_export=False,
+        scryfall_default_cards_path=tmp_path / "d.jsonl.gz", arbitrage_min_market_price_usd=2.0,
+        history_db_path=tmp_path / "h.db", optimizer_arb_margin_pct=10.0,
+        optimizer_target_cart_usd=None, optimizer_destination="US",
+    )
+    bot_mod._optimize_pipeline(config, -5.0, None, True, True, arb_margin_pct=arb_margin)
+    assert seen["min_discount_pct"] == expected
+    assert seen["over_budget"][0] == -5.0   # buy list margin untouched

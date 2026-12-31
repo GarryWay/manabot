@@ -30,6 +30,10 @@ pricer:
   cross_market_max_mp_qty: 4     # ...or with at most this many competing ManaPool copies
   bounds_report_pct: 0.15        # report sell-rule listings priced this far outside min/max
 
+optimizer:
+  over_budget_pct: 0     # buy list cards: allow up to this % over max price (negative = require a margin)
+  arb_margin_pct: 10     # arb riders: must be at least this % below market (stricter than the buy list)
+
 arbitrage:
   # Which below-market cards /arbitrage and optimize arb riders consider worth flipping.
   # 0 turns a rule off. The sales and trend rules read the price history archive.

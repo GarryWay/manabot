@@ -145,7 +145,7 @@ Or via `setup_bot.py` — it registers a startup service automatically (systemd 
 | Command | Parameters | Description |
 |---------|-----------|-------------|
 | `/run` | — | Match your buylist against live ManaPool prices and show results |
-| `/optimize` | `margin_pct`, `target_cart_usd`, `max_cart_usd`, `arb_riders`, `exclude_preorder`, `force_cards` | Run the cart optimizer; returns the best-value seller combination |
+| `/optimize` | `margin_pct`, `target_cart_usd`, `max_cart_usd`, `arb_riders`, `arb_margin_pct`, `exclude_preorder`, `force_cards` | Run the cart optimizer; returns the best-value seller combination. `margin_pct` applies to buy list cards, `arb_margin_pct` (default 10, config `optimizer.arb_margin_pct`) to arb riders |
 | `/arbitrage` | `min_discount_pct`, `min_quantity`, `target_cart_usd`, `max_cart_usd` | Find ManaPool listings trading below TCGPlayer market value |
 
 #### Buylist management
