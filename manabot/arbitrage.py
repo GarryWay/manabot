@@ -251,6 +251,21 @@ def find_candidates(
             log.info("Filtered out %d illiquid candidate(s) (< %.1f sales/30d)", skipped_illiquid, min_liquidity_sales)
         candidates = scored
 
+    # ManaPool's price feed has one row per condition, and the LP row's price is
+    # the lowest LP-or-better ask, so one cheap NM copy shows up as both an NM and
+    # an LP candidate. Keep one per printing+finish (cheapest; NM on a tie), or the
+    # cart asks for a second copy and the budget counts the same copy twice.
+    best: dict[tuple[str, Finish], ArbitrageCandidate] = {}
+    for c in candidates:
+        key = (c.listing.scryfall_id, c.listing.finish)
+        cur = best.get(key)
+        if cur is None or (c.listing.price_usd, c.listing.condition != Condition.NM) < (
+                cur.listing.price_usd, cur.listing.condition != Condition.NM):
+            best[key] = c
+    if len(best) < len(candidates):
+        log.info("Merged %d duplicate condition row(s) of the same printing", len(candidates) - len(best))
+    candidates = list(best.values())
+
     if demand is not None:
         candidates = _apply_demand_rules(candidates, demand, scryfall, history_db_path, today)
 

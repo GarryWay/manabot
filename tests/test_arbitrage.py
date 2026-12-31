@@ -110,8 +110,9 @@ def test_at_min_market_price_included():
 def test_market_price_usd_used_as_reference_not_listing_price():
     """The discount baseline is market_price_usd, not another listing's price_usd.
     Both NM and LP qualify when priced below the card-level market."""
-    nm = _listing(condition=Condition.NM, price=4.65, market=12.48)
-    lp = _listing(condition=Condition.LP, price=1.45, market=12.48)
+    # Different printings: rows of one printing+finish collapse to the cheapest.
+    nm = _listing(condition=Condition.NM, price=4.65, market=12.48, scryfall_id="nm-printing")
+    lp = _listing(condition=Condition.LP, price=1.45, market=12.48, scryfall_id="lp-printing")
     candidates = find_candidates([nm, lp], min_discount_pct=10.0, min_quantity=1)
     # Both are below the card market ($12.48): LP at 88.4%, NM at 62.7% — sorted desc
     assert len(candidates) == 2
@@ -509,3 +510,24 @@ def test_demand_archive_opened_read_only(tmp_path):
     _ = find_candidates(_pair(), scryfall=_ranked_scryfall(100), min_discount_pct=10.0, min_quantity=1,
                         demand=DemandRules(), history_db_path=path, today=TODAY)
     assert path.stat().st_mtime_ns == before
+
+
+def test_one_candidate_per_printing_and_finish():
+    # The feed's NM and LP rows quote the same cheap NM copy.
+    listings = [
+        _listing(condition=Condition.NM, price=1.00, market=2.00),
+        _listing(condition=Condition.LP, price=1.00, market=2.00),
+        _listing(condition=Condition.LP, price=1.00, market=2.00, finish=Finish.FOIL),
+    ]
+    c = find_candidates(listings, min_discount_pct=10.0, min_quantity=1)
+    assert sorted((x.listing.finish, x.listing.condition) for x in c) == [
+        (Finish.FOIL, Condition.LP), (Finish.NONFOIL, Condition.NM)]
+
+
+def test_duplicate_rows_keep_the_cheapest():
+    listings = [
+        _listing(condition=Condition.NM, price=1.50, market=2.00),
+        _listing(condition=Condition.LP, price=1.00, market=2.00),
+    ]
+    c = find_candidates(listings, min_discount_pct=10.0, min_quantity=1)
+    assert len(c) == 1 and c[0].listing.condition == Condition.LP and c[0].listing.price_usd == 1.00
