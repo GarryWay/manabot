@@ -488,3 +488,24 @@ def test_demand_rules_from_config_zero_disables():
     r = demand_rules(cfg)
     assert (r.max_edhrec_rank, r.min_printing_sales, r.sales_lookback_days, r.max_spike_pct, r.max_drop_pct) \
         == (None, 5, 14, None, 25.0)
+
+
+def test_demand_archive_query_error_keeps_candidates(tmp_path, monkeypatch):
+    import sqlite3
+    import manabot.forecast.signals as signals
+
+    def boom(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(signals, "printing_sales", boom)
+    kept = find_candidates(_pair(), scryfall=_ranked_scryfall(100), min_discount_pct=10.0, min_quantity=1,
+                           demand=DemandRules(min_printing_sales=3), history_db_path=_archive(tmp_path, sold=0),
+                           today=TODAY)
+    assert len(kept) == 1
+
+
+def test_demand_archive_opened_read_only(tmp_path):
+    path = _archive(tmp_path, sold=5)
+    before = path.stat().st_mtime_ns
+    _ = find_candidates(_pair(), scryfall=_ranked_scryfall(100), min_discount_pct=10.0, min_quantity=1,
+                        demand=DemandRules(), history_db_path=path, today=TODAY)
+    assert path.stat().st_mtime_ns == before

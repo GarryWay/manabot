@@ -298,10 +298,17 @@ def _apply_demand_rules(
     wants_archive = (rules.min_printing_sales is not None
                      or rules.max_spike_pct is not None or rules.max_drop_pct is not None)
     if candidates and wants_archive:
-        conn = _open_archive(history_db_path, rules, today)
+        try:
+            conn = _open_archive(history_db_path, rules, today)
+        except sqlite3.Error as e:
+            log.warning("Price history archive unreadable (%s) — arbitrage sales/trend rules skipped", e)
+            conn = None
         if conn is not None:
             try:
                 candidates = _apply_archive_rules(conn, candidates, rules, today)
+            except sqlite3.Error as e:
+                # e.g. locked while the nightly ingest writes (~02:00-02:45)
+                log.warning("Price history archive query failed (%s) — arbitrage sales/trend rules skipped", e)
             finally:
                 conn.close()
 
@@ -316,7 +323,9 @@ def _open_archive(path: Path | None, rules: DemandRules, today: date | None) -> 
     if path is None or not Path(path).exists():
         log.warning("No price history archive (%s) — arbitrage sales/trend rules skipped", path)
         return None
-    conn = sqlite3.connect(str(path))
+    # Read-only: never create or modify the archive. The temp tables used by the
+    # signal queries live in the connection's temp schema, which ro allows.
+    conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=10)
     days, latest = archive_status(conn)
     today = today or datetime.now(timezone.utc).date()
     if not latest or (today - date.fromisoformat(latest)).days > rules.max_archive_age_days:
